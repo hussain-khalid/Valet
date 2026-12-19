@@ -26,6 +26,12 @@ app = typer.Typer(
     help="Local credential broker for AI coding agents.",
     no_args_is_help=True,
 )
+admin_app = typer.Typer(
+    name="admin",
+    help="Human-only vault administration commands (run as the valet user).",
+    no_args_is_help=True,
+)
+app.add_typer(admin_app, name="admin")
 
 
 def _get_vault() -> Vault:
@@ -36,6 +42,7 @@ def _stdin_is_tty() -> bool:
     return sys.stdin.isatty()
 
 
+@admin_app.command("add")
 @app.command("add")
 def add_secret(
     alias: str = typer.Argument(..., help="Policy alias name for this secret."),
@@ -70,6 +77,7 @@ def add_secret(
     typer.echo(f"Stored secret for alias '{alias}'.")
 
 
+@admin_app.command("list")
 @app.command("list")
 def list_secrets() -> None:
     """List stored secret aliases (never prints secret values)."""
@@ -88,6 +96,7 @@ def list_secrets() -> None:
         typer.echo(alias)
 
 
+@admin_app.command("remove")
 @app.command("remove")
 def remove_secret(
     alias: str = typer.Argument(..., help="Policy alias name to remove."),
@@ -127,7 +136,11 @@ def serve_proxy(
         Path | None, typer.Option("--audit-log", help="Path to JSONL audit log file.")
     ] = None,
 ) -> None:
-    """Start the local HTTP egress proxy."""
+    """Start the local HTTP egress proxy (dev/compat mode)."""
+    typer.echo(
+        "WARNING: Dev mode: not a security boundary against a malicious agent.",
+        err=True,
+    )
     try:
         loaded_policy = load_policy(policy)
     except PolicyError as exc:

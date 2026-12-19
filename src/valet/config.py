@@ -272,3 +272,42 @@ def load_policy(path: str | Path) -> PolicyConfig:
         return PolicyConfig.model_validate(data)
     except ValidationError as exc:
         raise PolicyError(f"invalid policy in {policy_path}: {exc}") from exc
+
+
+class DaemonConfig(BaseModel):
+    """Configuration for `valetd` (typically root-owned or _valet-owned)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1] = 1
+    mode: Literal["dev", "isolated"] = "isolated"
+    socket_path: str | None = None
+    admin_socket_path: str | None = None
+    allowed_uids: list[int] = Field(default_factory=list)
+    allowed_gids: list[int] = Field(default_factory=list)
+    policy_path: str = "policy.yaml"
+    token_file: str | None = None
+    audit_log: str | None = None
+    strict: bool = False
+
+
+def load_daemon_config(path: str | Path) -> DaemonConfig:
+    """Load and validate a YAML daemon config file, failing closed on any error."""
+    cfg_path = Path(path)
+    try:
+        raw_text = cfg_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise PolicyError(f"failed to read daemon config {cfg_path}: {exc}") from exc
+
+    try:
+        data = yaml.load(raw_text, Loader=_UniqueKeySafeLoader)
+    except yaml.YAMLError as exc:
+        raise PolicyError(f"invalid YAML in daemon config {cfg_path}: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise PolicyError(f"daemon config {cfg_path} must contain a YAML mapping")
+
+    try:
+        return DaemonConfig.model_validate(data)
+    except ValidationError as exc:
+        raise PolicyError(f"invalid daemon config in {cfg_path}: {exc}") from exc

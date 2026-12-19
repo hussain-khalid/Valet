@@ -28,6 +28,7 @@ dev = [
 
 [project.scripts]
 valet = "valet.cli:app"
+valetd = "valet.daemon:daemon_app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/valet"]

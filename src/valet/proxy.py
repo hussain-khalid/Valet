@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import codecs
 import posixpath
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
@@ -15,7 +16,11 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from valet.audit import AuditLogger
-from valet.auth import verify_session_token
+from valet.auth import (
+    PeerCredentials,
+    resolve_peer_credentials_from_scope,
+    verify_session_token,
+)
 from valet.config import AliasPolicy, PolicyConfig
 from valet.scrubber import Scrubber, StreamScrubber
 from valet.vault import Vault
@@ -52,6 +57,10 @@ class ProxyConfig:
     max_request_bytes: int = 10 * 1024 * 1024
     request_timeout_seconds: float = 30.0
     max_redirects: int = 5
+    # Peer credential allowlist for Unix domain sockets
+    allowed_uids: list[int] | None = None
+    allowed_gids: list[int] | None = None
+    peer_cred_resolver: Callable[[Mapping[str, Any]], PeerCredentials | None] | None = None
     # Test / local upstream overrides (production always uses https on default port)
     upstream_scheme: str = "https"
     upstream_port: int | None = None
@@ -215,6 +224,38 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
             )
 
     async def handle_proxy(request: Request) -> Response:
+        # -1. Peer credential check (when configured for Unix domain socket)
+        if config.allowed_uids is not None or config.allowed_gids is not None:
+            resolver = config.peer_cred_resolver or resolve_peer_credentials_from_scope
+            creds = resolver(request.scope)
+            if creds is None:
+                _audit(
+                    alias="-",
+                    target=request.url.path,
+                    status=403,
+                    decision="denied",
+                    reason="peer_credentials_unavailable",
+                )
+                return JSONResponse({"error": "unauthorized peer"}, status_code=403)
+            if config.allowed_uids is not None and creds.uid not in config.allowed_uids:
+                _audit(
+                    alias="-",
+                    target=request.url.path,
+                    status=403,
+                    decision="denied",
+                    reason="peer_uid_not_allowed",
+                )
+                return JSONResponse({"error": "unauthorized peer"}, status_code=403)
+            if config.allowed_gids is not None and creds.gid not in config.allowed_gids:
+                _audit(
+                    alias="-",
+                    target=request.url.path,
+                    status=403,
+                    decision="denied",
+                    reason="peer_gid_not_allowed",
+                )
+                return JSONResponse({"error": "unauthorized peer"}, status_code=403)
+
         # 0. Validate Host header is localhost / 127.0.0.1
         if not _is_valid_local_host_header(request.headers.get("host")):
             _audit(
