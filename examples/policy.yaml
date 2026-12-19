@@ -1,0 +1,26 @@
+version: 1
+aliases:
+  stripe:
+    allowed_hosts: ["api.stripe.com"]
+    inject:
+      type: header
+      name: Authorization
+      format: "Bearer {secret}"
+    exec:
+      env_name: STRIPE_API_KEY
+      allowed_commands:
+        - argv: ["stripe", "charges", "list"]
+          denied_flags: ["--output", "-o"]
+  github:
+    allowed_hosts: ["api.github.com"]
+    inject:
+      type: header
+      name: Authorization
+      format: "token {secret}"
+    exec:
+      env_name: GH_TOKEN
+      allowed_commands:
+        - argv: ["gh", "pr", "list"]
+          denied_flags: ["--template", "--output", "-o"]
+        - argv: ["gh", "pr", "view"]
+          denied_flags: ["--template", "--output", "-o"]

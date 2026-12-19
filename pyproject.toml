@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "valet"
+version = "0.1.0"
+description = "A local credential broker for AI coding agents"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "cryptography==44.0.2",
+    "httpx==0.28.1",
+    "keyring==25.6.0",
+    "pydantic==2.11.3",
+    "pyyaml==6.0.2",
+    "starlette==0.46.2",
+    "typer==0.15.2",
+    "uvicorn==0.34.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.3.5",
+    "pytest-asyncio==0.26.0",
+    "ruff==0.11.7",
+]
+
+[project.scripts]
+valet = "valet.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/valet"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
