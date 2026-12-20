@@ -23,7 +23,7 @@ from valet.auth import (
 )
 from valet.config import AliasPolicy, PolicyConfig
 from valet.scrubber import Scrubber, StreamScrubber
-from valet.vault import Vault
+from valet.vault import Vault, VaultError
 
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _HOP_BY_HOP_HEADERS = frozenset(
@@ -388,7 +388,18 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
         body = b"".join(body_chunks)
 
         # 5. Retrieve secret from vault (after all policy checks pass)
-        secret = config.vault.retrieve(alias)
+        try:
+            secret = config.vault.retrieve(alias)
+        except VaultError:
+            _audit(
+                alias=alias,
+                target=target_display,
+                status=503,
+                decision="denied",
+                reason="vault_unavailable",
+            )
+            return JSONResponse({"error": "vault unavailable"}, status_code=503)
+
         if secret is None:
             _audit(
                 alias=alias,
@@ -399,7 +410,10 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
             )
             return JSONResponse({"error": "secret not found for alias"}, status_code=403)
 
-        known_secrets = config.vault.retrieve_all()
+        try:
+            known_secrets = config.vault.retrieve_all()
+        except VaultError:
+            known_secrets = {}
         if alias not in known_secrets:
             known_secrets[alias] = secret
 

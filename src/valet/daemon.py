@@ -33,7 +33,7 @@ from valet.auth import (
 )
 from valet.config import DaemonConfig, PolicyConfig, PolicyError, load_daemon_config, load_policy
 from valet.proxy import ProxyConfig, create_proxy_app
-from valet.vault import Vault, default_data_dir
+from valet.vault import EncryptedFileBackend, Vault, VaultError, default_data_dir
 
 DEV_MODE_WARNING = "Dev mode: not a security boundary against a malicious agent."
 _LOGGER = logging.getLogger("valet.daemon")
@@ -378,6 +378,12 @@ def run_daemon(
         raise typer.Exit(code=1) from exc
 
     vault = Vault()
+    if isinstance(vault.backend, EncryptedFileBackend) and sys.stdin.isatty():
+        try:
+            vault.list_aliases()
+        except VaultError as exc:
+            typer.echo(f"Error: failed to unlock vault: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
     logger = AuditLogger(log_path=Path(dcfg.audit_log) if dcfg.audit_log else None)
     token = generate_session_token()
     token_mode = 0o640 if dcfg.container_mode else 0o600
