@@ -1,0 +1,29 @@
+[Unit]
+Description=Valet local credential broker daemon
+Requires=valetd.socket
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=valet
+Group=valet
+ExecStart=/usr/local/bin/valetd --config /etc/valet/daemon.yaml
+Restart=on-failure
+RestartSec=3
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=/var/lib/valet /run/valet
+UMask=0077
+
+Environment=XDG_DATA_HOME=/var/lib/valet
+
+[Install]
+WantedBy=multi-user.target

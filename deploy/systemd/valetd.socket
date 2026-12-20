@@ -1,0 +1,12 @@
+[Unit]
+Description=Valet credential broker Unix domain socket
+
+[Socket]
+ListenStream=/run/valet/valet.sock
+SocketUser=valet
+SocketGroup=valet-agent
+SocketMode=0660
+DirectoryMode=0750
+
+[Install]
+WantedBy=sockets.target

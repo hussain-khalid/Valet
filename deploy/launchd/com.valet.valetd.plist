@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.valet.valetd</string>
+
+  <key>UserName</key>
+  <string>_valet</string>
+
+  <key>GroupName</key>
+  <string>_valet</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/valetd</string>
+    <string>--config</string>
+    <string>/etc/valet/daemon.yaml</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>XDG_DATA_HOME</key>
+    <string>/var/lib/valet</string>
+  </dict>
+
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
