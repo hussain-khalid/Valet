@@ -188,3 +188,25 @@ def test_encrypted_file_rejects_passphrase_env_vars_and_cli_flags(
     runner = CliRunner()
     res = runner.invoke(cli.app, ["add", "stripe", "--passphrase", "pw"])
     assert res.exit_code != 0
+
+
+def test_passphrase_file_for_container_mode(tmp_path: Path) -> None:
+    from valet.vault import read_passphrase_file
+
+    pw_file = tmp_path / "vault_passphrase"
+    pw_file.write_text("container-secret-passphrase-123\n", encoding="utf-8")
+    os.chmod(pw_file, 0o400)
+
+    assert read_passphrase_file(pw_file) == "container-secret-passphrase-123"
+
+    # Group/world readable passphrase file must be rejected
+    os.chmod(pw_file, 0o440)
+    with pytest.raises(VaultError, match="mode"):
+        read_passphrase_file(pw_file)
+    os.chmod(pw_file, 0o400)
+
+    # Symlinked passphrase file must be rejected
+    link_pw = tmp_path / "link_pw"
+    link_pw.symlink_to(pw_file)
+    with pytest.raises(VaultError):
+        read_passphrase_file(link_pw)

@@ -39,7 +39,7 @@ def write_session_token(
     """Write *token* to a restricted file (default 0600) and return its path."""
     token_path = path or (default_data_dir() / "session.token")
     token_path.parent.mkdir(parents=True, exist_ok=True)
-    dir_mode = 0o750 if (mode & stat.S_IRGRP) else 0o700
+    dir_mode = 0o755 if (mode & stat.S_IROTH) else (0o750 if (mode & stat.S_IRGRP) else 0o700)
     try:
         os.chmod(token_path.parent, dir_mode)
     except OSError:

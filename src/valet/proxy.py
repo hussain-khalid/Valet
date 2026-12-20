@@ -207,6 +207,11 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
         raise ValueError(
             "upstream_scheme must be 'https' unless allow_insecure_upstream_for_tests=True"
         )
+    if not config.allowed_host_headers:
+        raise ValueError("allowed_host_headers must not be empty")
+    for h in config.allowed_host_headers:
+        if not h or "*" in h or "?" in h or any(ch.isspace() for ch in h):
+            raise ValueError(f"invalid allowed_host_headers entry {h!r}: wildcards are forbidden")
 
     def _audit(
         *,

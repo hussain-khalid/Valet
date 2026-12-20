@@ -356,6 +356,28 @@ async def test_container_mode_allows_valet_host_header_over_tcp(tmp_path: Path) 
         r = await client.get("/stripe/v1/charges", headers={"X-Broker-Token": "tok"})
         assert r.status_code == 200
 
+        # Unknown Host header in container mode must still get 403
+        r_bad_host = await client.get(
+            "/stripe/v1/charges",
+            headers={"X-Broker-Token": "tok", "Host": "evil.com"},
+        )
+        assert r_bad_host.status_code == 403
+
+        r_other = await client.get(
+            "/stripe/v1/charges",
+            headers={"X-Broker-Token": "tok", "Host": "other-service:8443"},
+        )
+        assert r_other.status_code == 403
+
+    # Wildcard in allowed_host_headers must be rejected
+    with pytest.raises(ValueError, match="wildcard"):
+        create_agent_app(
+            policy=_make_policy(),
+            vault=_make_vault(tmp_path),
+            session_token="tok",
+            allowed_host_headers=frozenset({"*.valet"}),
+        )
+
 
 def test_plain_cli_refuses_in_isolated_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

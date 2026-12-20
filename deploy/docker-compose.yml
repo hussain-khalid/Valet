@@ -9,11 +9,19 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     volumes:
       - valet_vault:/var/lib/valet
       - valet_token:/run/valet
       - ./daemon.container.yaml:/etc/valet/daemon.yaml:ro
       - ./policy.container.yaml:/etc/valet/policy.yaml:ro
+    secrets:
+      - source: vault_passphrase
+        target: vault_passphrase
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
     environment:
       XDG_DATA_HOME: /var/lib/valet
     networks:
@@ -21,8 +29,8 @@ services:
       - egress
 
   agent:
-    image: python:3.12-slim
-    user: "65532:10001"
+    image: python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
+    user: "65532:65532"
     read_only: true
     cap_drop:
       - ALL
@@ -46,6 +54,10 @@ services:
       - valet
     networks:
       - valet_internal
+
+secrets:
+  vault_passphrase:
+    file: ./secrets/vault_passphrase
 
 networks:
   valet_internal:

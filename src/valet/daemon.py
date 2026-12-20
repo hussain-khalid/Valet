@@ -124,7 +124,7 @@ def _check_secret_file_perms(
     path: Path,
     allowed_uids: list[int],
     *,
-    allow_group_read: bool = False,
+    allow_container_token_read: bool = False,
 ) -> None:
     _check_parent_dirs(label, path, allowed_uids)
     st = _check_no_symlink(label, path)
@@ -133,8 +133,10 @@ def _check_secret_file_perms(
     mode = stat.S_IMODE(st.st_mode)
     if st.st_uid in allowed_uids:
         raise DaemonError(f"{label} file {path} is owned by allowed agent uid {st.st_uid}")
-    forbidden_bits = (stat.S_IWGRP | stat.S_IXGRP | stat.S_IRWXO) if allow_group_read else (
-        stat.S_IRWXG | stat.S_IRWXO
+    forbidden_bits = (
+        (stat.S_IWGRP | stat.S_IXGRP | stat.S_IWOTH | stat.S_IXOTH)
+        if allow_container_token_read
+        else (stat.S_IRWXG | stat.S_IRWXO)
     )
     if mode & forbidden_bits:
         raise DaemonError(
@@ -180,7 +182,7 @@ def verify_isolated_file_permissions(
     _check_secret_file_perms("vault", resolved_vault, allowed_uids)
     _check_secret_file_perms("audit", resolved_audit, allowed_uids)
     _check_secret_file_perms(
-        "token", resolved_token, allowed_uids, allow_group_read=dcfg.container_mode
+        "token", resolved_token, allowed_uids, allow_container_token_read=dcfg.container_mode
     )
     _check_config_file_perms("policy", resolved_policy, allowed_uids)
     if daemon_config_path is not None:
@@ -377,8 +379,16 @@ def run_daemon(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    vault = Vault()
-    if isinstance(vault.backend, EncryptedFileBackend) and sys.stdin.isatty():
+    if dcfg.vault_passphrase_file is not None:
+        vault = Vault(
+            backend=EncryptedFileBackend(passphrase_file=Path(dcfg.vault_passphrase_file))
+        )
+    else:
+        vault = Vault()
+
+    if isinstance(vault.backend, EncryptedFileBackend) and (
+        sys.stdin.isatty() or dcfg.vault_passphrase_file is not None
+    ):
         try:
             vault.list_aliases()
         except VaultError as exc:
@@ -386,7 +396,7 @@ def run_daemon(
             raise typer.Exit(code=1) from exc
     logger = AuditLogger(log_path=Path(dcfg.audit_log) if dcfg.audit_log else None)
     token = generate_session_token()
-    token_mode = 0o640 if dcfg.container_mode else 0o600
+    token_mode = 0o644 if dcfg.container_mode else 0o600
     token_path = write_session_token(
         token,
         path=Path(dcfg.token_file) if dcfg.token_file else None,

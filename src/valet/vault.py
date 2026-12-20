@@ -183,13 +183,49 @@ _FORBIDDEN_PASSPHRASE_ENV_VARS = (
 )
 
 
-def _default_passphrase_prompt(confirm: bool) -> str:
+def _reject_forbidden_passphrase_env_vars() -> None:
     for var in _FORBIDDEN_PASSPHRASE_ENV_VARS:
         if os.environ.get(var) is not None:
             raise VaultError(
                 f"passphrase environment variable {var!r} is forbidden; "
-                "use hidden terminal prompt or keychain entry"
+                "use hidden terminal prompt, keychain entry, or container secret file"
             )
+
+
+def read_passphrase_file(path: Path) -> str:
+    """Read encrypted-vault passphrase from a 0400/0600 regular file (container mode)."""
+    _reject_forbidden_passphrase_env_vars()
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, os.O_RDONLY | nofollow)
+    except OSError as exc:
+        raise VaultError(f"failed to open passphrase file {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise VaultError(f"passphrase file {path} is not a regular file")
+        if st.st_uid != os.getuid():
+            raise VaultError(f"passphrase file {path} must be owned by uid {os.getuid()}")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & (stat.S_IRWXG | stat.S_IRWXO | stat.S_IXUSR):
+            raise VaultError(
+                f"passphrase file {path} has unsafe mode {oct(mode)}; must be 0400 or 0600"
+            )
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            pw = fh.read().rstrip("\r\n")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    if not pw:
+        raise VaultError(f"passphrase file {path} must not be empty")
+    return pw
+
+
+def _default_passphrase_prompt(confirm: bool) -> str:
+    _reject_forbidden_passphrase_env_vars()
     if is_keyring_available():
         try:
             kc_pw = keyring.get_password(_SERVICE_NAME, "__vault_passphrase__")
@@ -218,9 +254,15 @@ class EncryptedFileBackend:
         self,
         vault_path: Path | None = None,
         passphrase_provider: Callable[[bool], str] | None = None,
+        passphrase_file: Path | None = None,
     ) -> None:
         self._vault_path = vault_path or (default_data_dir() / "vault.enc")
-        self._passphrase_provider = passphrase_provider or _default_passphrase_prompt
+        if passphrase_provider is not None:
+            self._passphrase_provider = passphrase_provider
+        elif passphrase_file is not None:
+            self._passphrase_provider = lambda _confirm: read_passphrase_file(passphrase_file)
+        else:
+            self._passphrase_provider = _default_passphrase_prompt
         self._cached_passphrase: str | None = None
 
     def _get_passphrase(self, confirm: bool) -> str:
