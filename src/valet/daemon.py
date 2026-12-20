@@ -234,6 +234,7 @@ def create_agent_app(
     allowed_uids: list[int] | None = None,
     allowed_gids: list[int] | None = None,
     peer_cred_resolver: Callable[[Mapping[str, Any]], PeerCredentials | None] | None = None,
+    allowed_host_headers: frozenset[str] = frozenset({"localhost", "127.0.0.1"}),
     upstream_scheme: str = "https",
     upstream_port: int | None = None,
     upstream_transport: httpx.AsyncBaseTransport | None = None,
@@ -250,6 +251,7 @@ def create_agent_app(
             allowed_uids=allowed_uids,
             allowed_gids=allowed_gids,
             peer_cred_resolver=peer_cred_resolver,
+            allowed_host_headers=allowed_host_headers,
             upstream_scheme=upstream_scheme,
             upstream_port=upstream_port,
             upstream_transport=upstream_transport,
@@ -285,6 +287,12 @@ def build_daemon_agent_app(
         allowed_uids = list(dcfg.allowed_uids) if dcfg.allowed_uids else None
         allowed_gids = list(dcfg.allowed_gids) if dcfg.allowed_gids else None
 
+    allowed_host_headers = (
+        frozenset({"localhost", "127.0.0.1", "valet"})
+        if dcfg.container_mode
+        else frozenset({"localhost", "127.0.0.1"})
+    )
+
     return create_agent_app(
         policy=policy,
         vault=vault,
@@ -294,6 +302,7 @@ def build_daemon_agent_app(
         allowed_uids=allowed_uids,
         allowed_gids=allowed_gids,
         peer_cred_resolver=peer_cred_resolver,
+        allowed_host_headers=allowed_host_headers,
         upstream_scheme=upstream_scheme,
         upstream_port=upstream_port,
         upstream_transport=upstream_transport,

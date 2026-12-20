@@ -38,6 +38,7 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = ["integration: Docker container isolation integration tests"]
 
 [tool.ruff]
 line-length = 100

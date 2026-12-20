@@ -1,0 +1,59 @@
+services:
+  valet:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - valet_vault:/var/lib/valet
+      - valet_token:/run/valet
+      - ./daemon.container.yaml:/etc/valet/daemon.yaml:ro
+      - ./policy.container.yaml:/etc/valet/policy.yaml:ro
+    environment:
+      XDG_DATA_HOME: /var/lib/valet
+    networks:
+      - valet_internal
+      - egress
+
+  agent:
+    image: python:3.12-slim
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    volumes:
+      - agent_workspace:/workspace
+      - valet_token:/run/valet:ro
+    working_dir: /workspace
+    environment:
+      VALET_PROXY_URL: http://valet:8443
+      VALET_TOKEN_FILE: /run/valet/session.token
+      # Disable common coding-agent telemetry endpoints (blocked on internal network)
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      DISABLE_TELEMETRY: "1"
+      DO_NOT_TRACK: "1"
+    command: ["sleep", "infinity"]
+    depends_on:
+      - valet
+    networks:
+      - valet_internal
+
+networks:
+  valet_internal:
+    internal: true
+  egress:
+    driver: bridge
+
+volumes:
+  valet_vault:
+  valet_token:
+  agent_workspace:

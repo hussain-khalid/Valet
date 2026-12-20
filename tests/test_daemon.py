@@ -328,6 +328,35 @@ async def test_isolated_mode_empty_uids_denies_all_and_refuses_tcp_without_conta
         assert r.status_code == 403
 
 
+async def test_container_mode_allows_valet_host_header_over_tcp(tmp_path: Path) -> None:
+    from valet.daemon import build_daemon_agent_app
+
+    async def ok(_req: Request) -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    upstream_app = Starlette(routes=[Route("/v1/charges", ok, methods=["GET"])])
+    dcfg = DaemonConfig(
+        mode="isolated",
+        container_mode=True,
+        socket_path=None,
+        policy_path=str(tmp_path / "policy.yaml"),
+    )
+    app = build_daemon_agent_app(
+        dcfg=dcfg,
+        policy=_make_policy(),
+        vault=_make_vault(tmp_path),
+        session_token="tok",
+        upstream_scheme="http",
+        allow_insecure_upstream_for_tests=True,
+        upstream_transport=httpx.ASGITransport(app=upstream_app),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://valet:8443"
+    ) as client:
+        r = await client.get("/stripe/v1/charges", headers={"X-Broker-Token": "tok"})
+        assert r.status_code == 200
+
+
 def test_plain_cli_refuses_in_isolated_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

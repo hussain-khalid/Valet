@@ -27,7 +27,7 @@ jobs:
       - name: Lint
         run: ruff check src tests examples/mcp_server.py
       - name: Test
-        run: pytest -v --junitxml=junit.xml
+        run: pytest -v -m "not integration" --junitxml=junit.xml
       - name: Verify no unexpected skipped tests
         run: |
           python - <<'PY'

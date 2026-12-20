@@ -1,0 +1,6 @@
+version: 1
+mode: isolated
+container_mode: true
+policy_path: /etc/valet/policy.yaml
+token_file: /run/valet/session.token
+audit_log: /var/lib/valet/audit.jsonl

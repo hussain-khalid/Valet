@@ -1,0 +1,26 @@
+version: 1
+aliases:
+  anthropic:
+    allowed_hosts: ["api.anthropic.com"]
+    inject:
+      type: header
+      name: x-api-key
+      format: "{secret}"
+  openai:
+    allowed_hosts: ["api.openai.com"]
+    inject:
+      type: header
+      name: Authorization
+      format: "Bearer {secret}"
+  github:
+    allowed_hosts: ["api.github.com"]
+    inject:
+      type: header
+      name: Authorization
+      format: "token {secret}"
+  stripe:
+    allowed_hosts: ["api.stripe.com"]
+    inject:
+      type: header
+      name: Authorization
+      format: "Bearer {secret}"

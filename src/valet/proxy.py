@@ -61,6 +61,7 @@ class ProxyConfig:
     allowed_uids: list[int] | None = None
     allowed_gids: list[int] | None = None
     peer_cred_resolver: Callable[[Mapping[str, Any]], PeerCredentials | None] | None = None
+    allowed_host_headers: frozenset[str] = frozenset({"localhost", "127.0.0.1"})
     # Test / local upstream overrides (production always uses https on default port)
     upstream_scheme: str = "https"
     upstream_port: int | None = None
@@ -183,8 +184,11 @@ def _inject_credential(
     return str(parsed.copy_with(params=params))
 
 
-def _is_valid_local_host_header(host_header: str | None) -> bool:
-    """Validate that the incoming Host header is localhost or 127.0.0.1 (with optional port)."""
+def _is_valid_local_host_header(
+    host_header: str | None,
+    allowed_hosts: frozenset[str] = frozenset({"localhost", "127.0.0.1"}),
+) -> bool:
+    """Validate that the incoming Host header is in *allowed_hosts* (with optional port)."""
     if not host_header:
         return False
     host = host_header.strip().lower()
@@ -194,7 +198,7 @@ def _is_valid_local_host_header(host_header: str | None) -> bool:
             return False
     else:
         hostname = host
-    return hostname in {"localhost", "127.0.0.1"}
+    return hostname in allowed_hosts
 
 
 def create_proxy_app(config: ProxyConfig) -> Starlette:
@@ -256,8 +260,10 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
                 )
                 return JSONResponse({"error": "unauthorized peer"}, status_code=403)
 
-        # 0. Validate Host header is localhost / 127.0.0.1
-        if not _is_valid_local_host_header(request.headers.get("host")):
+        # 0. Validate Host header is localhost / 127.0.0.1 (or configured container alias)
+        if not _is_valid_local_host_header(
+            request.headers.get("host"), config.allowed_host_headers
+        ):
             _audit(
                 alias="-",
                 target=request.url.path,
