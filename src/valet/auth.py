@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import hmac
 import os
 import secrets
@@ -63,9 +65,9 @@ def set_unix_socket_permissions(socket_path: Path, mode: int = 0o660) -> None:
         os.chmod(socket_path, mode)
 
 
-def get_peer_credentials(sock: socket.socket) -> PeerCredentials | None:
+def get_peer_credentials(sock: Any) -> PeerCredentials | None:
     """Retrieve OS peer credentials from a connected Unix domain socket."""
-    if sock.family != socket.AF_UNIX:
+    if getattr(sock, "family", None) != socket.AF_UNIX:
         return None
 
     # Linux: SO_PEERCRED -> struct ucred { pid_t pid; uid_t uid; gid_t gid; }
@@ -77,28 +79,29 @@ def get_peer_credentials(sock: socket.socket) -> PeerCredentials | None:
         except OSError:
             return None
 
-    # macOS / BSD: getpeereid (LOCAL_PEERCRED)
+    # macOS / BSD: libc getpeereid(int fd, uid_t *euid, gid_t *egid)
     try:
-        if hasattr(os, "getpeereid"):
-            uid, gid = os.getpeereid(sock.fileno())  # type: ignore[attr-defined]
-            return PeerCredentials(uid=uid, gid=gid, pid=None)
-        if hasattr(socket, "SOL_LOCAL") and hasattr(socket, "LOCAL_PEERCRED"):
-            # Fallback using LOCAL_PEERCRED (xucred: cr_version(u_int), cr_uid(uid_t), ...)
-            raw = sock.getsockopt(
-                socket.SOL_LOCAL, socket.LOCAL_PEERCRED, struct.calcsize("IIh16I")
-            )
-            _ver, uid, _ngroups, gid = struct.unpack("IIhI", raw[:14])
-            return PeerCredentials(uid=uid, gid=gid, pid=None)
-    except OSError:
+        libc_name = ctypes.util.find_library("c")
+        if libc_name:
+            libc = ctypes.CDLL(libc_name)
+            if hasattr(libc, "getpeereid"):
+                uid = ctypes.c_uint()
+                gid = ctypes.c_uint()
+                if libc.getpeereid(sock.fileno(), ctypes.byref(uid), ctypes.byref(gid)) == 0:
+                    return PeerCredentials(uid=int(uid.value), gid=int(gid.value), pid=None)
+    except (OSError, AttributeError):
         return None
     return None
 
 
 def resolve_peer_credentials_from_scope(scope: Mapping[str, Any]) -> PeerCredentials | None:
-    """Extract PeerCredentials from an ASGI scope's transport socket if available."""
+    """Extract PeerCredentials from an ASGI scope if available."""
+    direct = scope.get("valet.peer_creds")
+    if isinstance(direct, PeerCredentials):
+        return direct
     transport = scope.get("transport")
     if transport is not None and hasattr(transport, "get_extra_info"):
         sock = transport.get_extra_info("socket")
-        if isinstance(sock, socket.socket):
+        if sock is not None:
             return get_peer_credentials(sock)
     return None

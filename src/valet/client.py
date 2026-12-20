@@ -7,6 +7,10 @@ from pathlib import Path
 import httpx
 
 
+class ValetClientError(Exception):
+    """Raised when the valetd daemon cannot be reached or returns a transport error."""
+
+
 class ValetClient:
     """Thin client that forwards requests to `valetd` without touching the vault."""
 
@@ -44,12 +48,15 @@ class ValetClient:
         req_headers = dict(headers or {})
         req_headers["X-Broker-Token"] = self._session_token
 
-        async with httpx.AsyncClient(
-            transport=self._transport, timeout=self._timeout
-        ) as client:
-            return await client.request(
-                method=method.upper(),
-                url=url,
-                headers=req_headers,
-                content=content,
-            )
+        try:
+            async with httpx.AsyncClient(
+                transport=self._transport, timeout=self._timeout
+            ) as client:
+                return await client.request(
+                    method=method.upper(),
+                    url=url,
+                    headers=req_headers,
+                    content=content,
+                )
+        except (httpx.RequestError, OSError) as exc:
+            raise ValetClientError(f"valetd daemon unreachable: {exc}") from exc

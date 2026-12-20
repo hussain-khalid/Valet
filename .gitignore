@@ -1,5 +1,14 @@
 .venv/
 __pycache__/
+*.py[cod]
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
+dist/
+build/
+*.enc
+aliases.json
+*.token
+*.jsonl
+*.log
+*.sock

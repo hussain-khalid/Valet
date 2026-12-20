@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import httpx
+import pytest
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -192,3 +193,197 @@ async def test_thin_client_talks_to_daemon(tmp_path: Path) -> None:
     assert resp.status_code == 200
     assert _FAKE_SECRET not in resp.text
     assert "[REDACTED:stripe]" in resp.text
+
+
+async def test_real_unix_socket_peer_cred_allow_and_deny(tmp_path: Path) -> None:
+    import os
+    import tempfile
+    import threading
+    import time
+
+    import uvicorn
+
+    from valet.daemon import create_unix_uvicorn_config
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="valet_") as sock_dir:
+        sock_path = Path(sock_dir) / "a.sock"
+        sock_denied = Path(sock_dir) / "d.sock"
+        token = generate_session_token()
+        my_uid = os.getuid()
+        audit_logger = AuditLogger(log_path=tmp_path / "audit.jsonl")
+
+        async def ok(_req: Request) -> JSONResponse:
+            return JSONResponse({"ok": True})
+
+        upstream_app = Starlette(routes=[Route("/v1/charges", ok, methods=["GET"])])
+        agent_app = create_agent_app(
+            policy=_make_policy(),
+            vault=_make_vault(tmp_path),
+            session_token=token,
+            audit_logger=audit_logger,
+            allowed_uids=[my_uid],
+            upstream_scheme="http",
+            allow_insecure_upstream_for_tests=True,
+            upstream_transport=httpx.ASGITransport(app=upstream_app),
+        )
+
+        server = uvicorn.Server(create_unix_uvicorn_config(agent_app, sock_path, log_level="error"))
+        server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        t1 = threading.Thread(target=server.run, daemon=True)
+        t1.start()
+        deadline = time.monotonic() + 5.0
+        while not server.started and t1.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert server.started, "uvicorn failed to start on unix socket"
+
+        try:
+            client = ValetClient(
+                session_token=token,
+                socket_path=sock_path,
+                base_url="http://localhost",
+            )
+            r_ok = await client.request("GET", "stripe", "/v1/charges")
+            assert r_ok.status_code == 200
+
+            # Simulate a connection from a different UID
+            agent_app_denied = create_agent_app(
+                policy=_make_policy(),
+                vault=_make_vault(tmp_path),
+                session_token=token,
+                audit_logger=audit_logger,
+                allowed_uids=[my_uid + 1],
+                upstream_scheme="http",
+                allow_insecure_upstream_for_tests=True,
+                upstream_transport=httpx.ASGITransport(app=upstream_app),
+            )
+            srv2 = uvicorn.Server(
+                create_unix_uvicorn_config(agent_app_denied, sock_denied, log_level="error")
+            )
+            srv2.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+            t2 = threading.Thread(target=srv2.run, daemon=True)
+            t2.start()
+            deadline2 = time.monotonic() + 5.0
+            while not srv2.started and t2.is_alive() and time.monotonic() < deadline2:
+                time.sleep(0.01)
+            assert srv2.started, "uvicorn failed to start on denied unix socket"
+            try:
+                c2 = ValetClient(
+                    session_token=token,
+                    socket_path=sock_denied,
+                    base_url="http://localhost",
+                )
+                r_denied = await c2.request("GET", "stripe", "/v1/charges")
+                assert r_denied.status_code == 403
+            finally:
+                srv2.should_exit = True
+                t2.join(timeout=3.0)
+        finally:
+            server.should_exit = True
+            t1.join(timeout=3.0)
+
+
+async def test_isolated_mode_empty_uids_denies_all_and_refuses_tcp_without_container_mode(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from valet.daemon import DaemonError, build_daemon_agent_app
+
+    # Isolated mode over TCP (no socket_path) without container_mode=True must fail
+    tcp_cfg = DaemonConfig(
+        mode="isolated",
+        socket_path=None,
+        container_mode=False,
+        allowed_uids=[1001],
+        policy_path=str(tmp_path / "policy.yaml"),
+    )
+    with pytest.raises(DaemonError, match="container_mode"):
+        build_daemon_agent_app(
+            dcfg=tcp_cfg,
+            policy=_make_policy(),
+            vault=_make_vault(tmp_path),
+            session_token="tok",
+        )
+
+    # Isolated mode with empty allowed_uids (and not container_mode) denies everyone
+    empty_uid_cfg = DaemonConfig(
+        mode="isolated",
+        socket_path=str(tmp_path / "valet.sock"),
+        container_mode=False,
+        allowed_uids=[],
+        policy_path=str(tmp_path / "policy.yaml"),
+    )
+    app = build_daemon_agent_app(
+        dcfg=empty_uid_cfg,
+        policy=_make_policy(),
+        vault=_make_vault(tmp_path),
+        session_token="tok",
+        peer_cred_resolver=lambda _s: PeerCredentials(uid=1001, gid=1001),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8443"
+    ) as client:
+        r = await client.get("/stripe/v1/charges", headers={"X-Broker-Token": "tok"})
+        assert r.status_code == 403
+
+
+def test_plain_cli_refuses_in_isolated_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from typer.testing import CliRunner
+
+    from valet import cli
+
+    monkeypatch.setenv("VALET_MODE", "isolated")
+    runner = CliRunner()
+    for cmd in (["add", "stripe"], ["remove", "stripe"], ["serve"]):
+        res = runner.invoke(cli.app, cmd)
+        assert res.exit_code != 0
+        assert "valet admin" in res.output or "valetd" in res.output
+
+
+def test_agent_routes_have_no_admin_routes_and_admin_socket_0600(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    from valet.auth import set_unix_socket_permissions
+
+    agent_app = create_agent_app(
+        policy=_make_policy(),
+        vault=_make_vault(tmp_path),
+        session_token="tok",
+    )
+    paths = [getattr(r, "path", "") for r in agent_app.routes]
+    assert not any("admin" in p.lower() for p in paths)
+
+    # Admin socket permissions helper enforces 0600
+    admin_sock = tmp_path / "admin.sock"
+    admin_sock.touch()
+    set_unix_socket_permissions(admin_sock, 0o600)
+    assert stat.S_IMODE(os.stat(admin_sock).st_mode) == 0o600
+
+
+async def test_client_does_not_import_vault_and_handles_unreachable_daemon(
+    tmp_path: Path,
+) -> None:
+    import ast
+
+    import pytest
+
+    from valet.client import ValetClientError
+
+    client_src = Path("src/valet/client.py").read_text(encoding="utf-8")
+    tree = ast.parse(client_src)
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.append(node.module)
+    assert not any("vault" in m for m in imported_modules)
+
+    client = ValetClient(
+        session_token="tok",
+        socket_path=tmp_path / "nonexistent.sock",
+        base_url="http://localhost",
+    )
+    with pytest.raises(ValetClientError, match="unreachable"):
+        await client.request("GET", "stripe", "/v1/charges")

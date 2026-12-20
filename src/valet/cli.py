@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import getpass
+import os
 import sys
 from pathlib import Path
 from typing import Annotated
@@ -42,12 +43,34 @@ def _stdin_is_tty() -> bool:
     return sys.stdin.isatty()
 
 
+def _fail_if_isolated_mode(cmd_name: str, replacement: str) -> None:
+    if os.environ.get("VALET_MODE", "").strip().lower() == "isolated":
+        typer.echo(
+            f"Error: plain 'valet {cmd_name}' is disabled in isolated mode; "
+            f"use '{replacement}'.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+
 @admin_app.command("add")
+def admin_add_secret(
+    alias: str = typer.Argument(..., help="Policy alias name for this secret."),
+) -> None:
+    """Store a secret for ALIAS via hidden interactive terminal input."""
+    _add_secret_impl(alias)
+
+
 @app.command("add")
 def add_secret(
     alias: str = typer.Argument(..., help="Policy alias name for this secret."),
 ) -> None:
-    """Store a secret for ALIAS via hidden interactive terminal input."""
+    """Store a secret for ALIAS via hidden interactive terminal input (dev mode)."""
+    _fail_if_isolated_mode("add", "valet admin add")
+    _add_secret_impl(alias)
+
+
+def _add_secret_impl(alias: str) -> None:
     try:
         validate_alias(alias)
     except VaultError as exc:
@@ -97,11 +120,23 @@ def list_secrets() -> None:
 
 
 @admin_app.command("remove")
+def admin_remove_secret(
+    alias: str = typer.Argument(..., help="Policy alias name to remove."),
+) -> None:
+    """Remove a stored secret by alias."""
+    _remove_secret_impl(alias)
+
+
 @app.command("remove")
 def remove_secret(
     alias: str = typer.Argument(..., help="Policy alias name to remove."),
 ) -> None:
-    """Remove a stored secret by alias."""
+    """Remove a stored secret by alias (dev mode)."""
+    _fail_if_isolated_mode("remove", "valet admin remove")
+    _remove_secret_impl(alias)
+
+
+def _remove_secret_impl(alias: str) -> None:
     try:
         validate_alias(alias)
         vault = _get_vault()
@@ -137,6 +172,7 @@ def serve_proxy(
     ] = None,
 ) -> None:
     """Start the local HTTP egress proxy (dev/compat mode)."""
+    _fail_if_isolated_mode("serve", "valetd run")
     typer.echo(
         "WARNING: Dev mode: not a security boundary against a malicious agent.",
         err=True,

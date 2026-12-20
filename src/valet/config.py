@@ -281,6 +281,7 @@ class DaemonConfig(BaseModel):
 
     version: Literal[1] = 1
     mode: Literal["dev", "isolated"] = "isolated"
+    container_mode: bool = False
     socket_path: str | None = None
     admin_socket_path: str | None = None
     allowed_uids: list[int] = Field(default_factory=list)
