@@ -33,20 +33,23 @@ def generate_session_token() -> str:
     return secrets.token_urlsafe(32)
 
 
-def write_session_token(token: str, path: Path | None = None) -> Path:
-    """Write *token* to a user-only (0600) file and return its path."""
+def write_session_token(
+    token: str, path: Path | None = None, *, mode: int = 0o600
+) -> Path:
+    """Write *token* to a restricted file (default 0600) and return its path."""
     token_path = path or (default_data_dir() / "session.token")
     token_path.parent.mkdir(parents=True, exist_ok=True)
+    dir_mode = 0o750 if (mode & stat.S_IRGRP) else 0o700
     try:
-        os.chmod(token_path.parent, 0o700)
+        os.chmod(token_path.parent, dir_mode)
     except OSError:
         pass
 
-    fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(token + "\n")
     try:
-        os.chmod(token_path, stat.S_IRUSR | stat.S_IWUSR)
+        os.chmod(token_path, mode)
     except OSError:
         pass
     return token_path

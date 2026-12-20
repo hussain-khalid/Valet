@@ -392,9 +392,14 @@ def test_plain_cli_refuses_in_isolated_mode(
 def test_valetd_refuses_to_start_without_valid_daemon_config(tmp_path: Path) -> None:
     from typer.testing import CliRunner
 
+    from valet import cli
     from valet.daemon import daemon_app
 
     runner = CliRunner()
+    help_res = runner.invoke(cli.app, ["--help"])
+    assert help_res.exit_code == 0
+    assert "valet" in help_res.output
+
     missing_cfg = tmp_path / "missing_daemon.yaml"
     res = runner.invoke(daemon_app, ["--config", str(missing_cfg)])
     assert res.exit_code != 0

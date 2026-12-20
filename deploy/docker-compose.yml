@@ -22,7 +22,7 @@ services:
 
   agent:
     image: python:3.12-slim
-    user: "65532:65532"
+    user: "65532:10001"
     read_only: true
     cap_drop:
       - ALL

@@ -119,7 +119,13 @@ def _check_no_symlink(label: str, path: Path) -> os.stat_result | None:
     return st
 
 
-def _check_secret_file_perms(label: str, path: Path, allowed_uids: list[int]) -> None:
+def _check_secret_file_perms(
+    label: str,
+    path: Path,
+    allowed_uids: list[int],
+    *,
+    allow_group_read: bool = False,
+) -> None:
     _check_parent_dirs(label, path, allowed_uids)
     st = _check_no_symlink(label, path)
     if st is None:
@@ -127,7 +133,10 @@ def _check_secret_file_perms(label: str, path: Path, allowed_uids: list[int]) ->
     mode = stat.S_IMODE(st.st_mode)
     if st.st_uid in allowed_uids:
         raise DaemonError(f"{label} file {path} is owned by allowed agent uid {st.st_uid}")
-    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+    forbidden_bits = (stat.S_IWGRP | stat.S_IXGRP | stat.S_IRWXO) if allow_group_read else (
+        stat.S_IRWXG | stat.S_IRWXO
+    )
+    if mode & forbidden_bits:
         raise DaemonError(
             f"{label} file {path} has overly permissive mode {oct(mode)}; must not be "
             "group/world readable or writable"
@@ -170,7 +179,9 @@ def verify_isolated_file_permissions(
 
     _check_secret_file_perms("vault", resolved_vault, allowed_uids)
     _check_secret_file_perms("audit", resolved_audit, allowed_uids)
-    _check_secret_file_perms("token", resolved_token, allowed_uids)
+    _check_secret_file_perms(
+        "token", resolved_token, allowed_uids, allow_group_read=dcfg.container_mode
+    )
     _check_config_file_perms("policy", resolved_policy, allowed_uids)
     if daemon_config_path is not None:
         _check_config_file_perms("daemon config", daemon_config_path, allowed_uids)
@@ -369,8 +380,11 @@ def run_daemon(
     vault = Vault()
     logger = AuditLogger(log_path=Path(dcfg.audit_log) if dcfg.audit_log else None)
     token = generate_session_token()
+    token_mode = 0o640 if dcfg.container_mode else 0o600
     token_path = write_session_token(
-        token, path=Path(dcfg.token_file) if dcfg.token_file else None
+        token,
+        path=Path(dcfg.token_file) if dcfg.token_file else None,
+        mode=token_mode,
     )
 
     try:
