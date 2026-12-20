@@ -3,6 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import ctypes.util
+import logging
+import os
+import resource
+import stat
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Annotated, Any
@@ -26,13 +33,116 @@ from valet.auth import (
 )
 from valet.config import DaemonConfig, PolicyConfig, PolicyError, load_daemon_config, load_policy
 from valet.proxy import ProxyConfig, create_proxy_app
-from valet.vault import Vault
+from valet.vault import Vault, default_data_dir
 
 DEV_MODE_WARNING = "Dev mode: not a security boundary against a malicious agent."
+_LOGGER = logging.getLogger("valet.daemon")
 
 
 class DaemonError(Exception):
     """Raised when daemon configuration or startup checks fail."""
+
+
+def _try_mlockall() -> bool:
+    """Attempt to lock process memory against swapping (MCL_CURRENT | MCL_FUTURE)."""
+    try:
+        libc_name = ctypes.util.find_library("c")
+        if not libc_name:
+            return False
+        libc = ctypes.CDLL(libc_name)
+        if not hasattr(libc, "mlockall"):
+            return False
+        # MCL_CURRENT=1, MCL_FUTURE=2 on Linux; 1|2=3
+        mcl_flags = 3
+        return libc.mlockall(mcl_flags) == 0
+    except OSError:
+        return False
+
+
+def apply_process_hardening(*, enable_ptrace_deny: bool = True) -> None:
+    """Harden the daemon process: umask 0077, core=0, non-dumpable, and mlockall."""
+    os.umask(0o077)
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (OSError, ValueError) as exc:
+        _LOGGER.warning("failed to disable core dumps via setrlimit: %s", exc)
+
+    if sys.platform.startswith("linux"):
+        try:
+            libc_name = ctypes.util.find_library("c")
+            if libc_name:
+                libc = ctypes.CDLL(libc_name)
+                # PR_SET_DUMPABLE = 4
+                libc.prctl(4, 0, 0, 0, 0)
+        except OSError as exc:
+            _LOGGER.warning("failed to set PR_SET_DUMPABLE=0: %s", exc)
+    elif sys.platform == "darwin" and enable_ptrace_deny:
+        try:
+            libc_name = ctypes.util.find_library("c")
+            if libc_name:
+                libc = ctypes.CDLL(libc_name)
+                # PT_DENY_ATTACH = 31 on macOS
+                libc.ptrace(31, 0, 0, 0)
+        except OSError as exc:
+            _LOGGER.warning("failed to set PT_DENY_ATTACH: %s", exc)
+
+    if not _try_mlockall():
+        _LOGGER.warning("mlockall failed or is not permitted; secret pages may be swappable")
+
+
+def _check_secret_file_perms(label: str, path: Path, allowed_uids: list[int]) -> None:
+    if not path.exists():
+        return
+    st = os.stat(path)
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid in allowed_uids:
+        raise DaemonError(f"{label} file {path} is owned by allowed agent uid {st.st_uid}")
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise DaemonError(
+            f"{label} file {path} has overly permissive mode {oct(mode)}; must not be "
+            "group/world readable or writable"
+        )
+
+
+def _check_config_file_perms(label: str, path: Path, allowed_uids: list[int]) -> None:
+    if not path.exists():
+        return
+    st = os.stat(path)
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid in allowed_uids:
+        raise DaemonError(f"{label} file {path} is owned by allowed agent uid {st.st_uid}")
+    if mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise DaemonError(
+            f"{label} file {path} is group/world writable ({oct(mode)})"
+        )
+
+
+def verify_isolated_file_permissions(
+    *,
+    dcfg: DaemonConfig,
+    daemon_config_path: Path | None = None,
+    vault_path: Path | None = None,
+) -> None:
+    """Fail closed in isolated mode if vault, audit, token, policy, or config perms are unsafe."""
+    if dcfg.mode != "isolated":
+        return
+
+    allowed_uids = list(dcfg.allowed_uids)
+    resolved_vault = vault_path or (default_data_dir() / "vault.enc")
+    resolved_audit = (
+        Path(dcfg.audit_log) if dcfg.audit_log else (default_data_dir() / "audit.jsonl")
+    )
+    resolved_token = (
+        Path(dcfg.token_file) if dcfg.token_file else (default_data_dir() / "session.token")
+    )
+    resolved_policy = Path(dcfg.policy_path)
+
+    _check_secret_file_perms("vault", resolved_vault, allowed_uids)
+    _check_secret_file_perms("audit", resolved_audit, allowed_uids)
+    _check_secret_file_perms("token", resolved_token, allowed_uids)
+    _check_config_file_perms("policy", resolved_policy, allowed_uids)
+    if daemon_config_path is not None:
+        _check_config_file_perms("daemon config", daemon_config_path, allowed_uids)
 
 
 class PeerCredH11Protocol(H11Protocol):
@@ -209,6 +319,13 @@ def run_daemon(
 
     if dcfg.mode == "dev":
         typer.echo(f"WARNING: {DEV_MODE_WARNING}", err=True)
+    else:
+        apply_process_hardening()
+        try:
+            verify_isolated_file_permissions(dcfg=dcfg, daemon_config_path=config_file)
+        except DaemonError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
 
     try:
         loaded_policy = load_policy(dcfg.policy_path)

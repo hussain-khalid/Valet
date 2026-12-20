@@ -1,0 +1,145 @@
+"""Tests for Phase 7b: daemon process hardening and startup self-checks."""
+
+from __future__ import annotations
+
+import logging
+import os
+import resource
+import sys
+from pathlib import Path
+
+import pytest
+
+from valet.config import DaemonConfig
+from valet.daemon import DaemonError, apply_process_hardening, verify_isolated_file_permissions
+
+
+def test_process_hardening_sets_core_limit_and_umask(tmp_path: Path) -> None:
+    orig_umask = os.umask(0o022)
+    orig_core = resource.getrlimit(resource.RLIMIT_CORE)
+    try:
+        apply_process_hardening(enable_ptrace_deny=False)
+        assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
+        cur_umask = os.umask(0o077)
+        os.umask(cur_umask)
+        assert cur_umask == 0o077
+    finally:
+        os.umask(orig_umask)
+        try:
+            resource.setrlimit(resource.RLIMIT_CORE, orig_core)
+        except (OSError, ValueError):
+            pass
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_DUMPABLE is Linux-only")
+def test_linux_prctl_dumpable_zero() -> None:
+    import ctypes
+    import ctypes.util
+
+    apply_process_hardening(enable_ptrace_deny=False)
+    assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
+
+    libc = ctypes.CDLL(ctypes.util.find_library("c"))
+    # PR_GET_DUMPABLE == 3
+    dumpable = libc.prctl(3, 0, 0, 0, 0)
+    assert dumpable == 0
+
+
+def test_mlockall_failure_logs_warning_and_continues(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import valet.daemon as daemon_mod
+
+    monkeypatch.setattr(daemon_mod, "_try_mlockall", lambda: False)
+    with caplog.at_level(logging.WARNING, logger="valet.daemon"):
+        apply_process_hardening(enable_ptrace_deny=False)
+    assert any("mlockall" in rec.message.lower() for rec in caplog.records)
+
+
+def test_isolated_self_check_rejects_bad_vault_audit_token_and_config_perms(
+    tmp_path: Path,
+) -> None:
+    policy_path = tmp_path / "policy.yaml"
+    daemon_cfg_path = tmp_path / "daemon.yaml"
+    vault_path = tmp_path / "vault.enc"
+    audit_path = tmp_path / "audit.jsonl"
+    token_path = tmp_path / "session.token"
+
+    for p in (policy_path, daemon_cfg_path):
+        p.write_text("version: 1\n", encoding="utf-8")
+        os.chmod(p, 0o644)
+
+    for p in (vault_path, audit_path, token_path):
+        p.write_text("data", encoding="utf-8")
+        os.chmod(p, 0o600)
+
+    other_uid = os.getuid() + 1000
+    dcfg = DaemonConfig(
+        mode="isolated",
+        socket_path=str(tmp_path / "valet.sock"),
+        allowed_uids=[other_uid],
+        policy_path=str(policy_path),
+        audit_log=str(audit_path),
+        token_file=str(token_path),
+    )
+
+    # Clean state passes
+    verify_isolated_file_permissions(
+        dcfg=dcfg,
+        daemon_config_path=daemon_cfg_path,
+        vault_path=vault_path,
+    )
+
+    # 1. Vault file group/world-readable -> fails closed
+    os.chmod(vault_path, 0o640)
+    with pytest.raises(DaemonError, match="vault"):
+        verify_isolated_file_permissions(
+            dcfg=dcfg, daemon_config_path=daemon_cfg_path, vault_path=vault_path
+        )
+    os.chmod(vault_path, 0o600)
+
+    # 2. Audit log group/world-writable -> fails closed
+    os.chmod(audit_path, 0o620)
+    with pytest.raises(DaemonError, match="audit"):
+        verify_isolated_file_permissions(
+            dcfg=dcfg, daemon_config_path=daemon_cfg_path, vault_path=vault_path
+        )
+    os.chmod(audit_path, 0o600)
+
+    # 3. Token file group/world-readable -> fails closed
+    os.chmod(token_path, 0o644)
+    with pytest.raises(DaemonError, match="token"):
+        verify_isolated_file_permissions(
+            dcfg=dcfg, daemon_config_path=daemon_cfg_path, vault_path=vault_path
+        )
+    os.chmod(token_path, 0o600)
+
+    # 4. Policy file group/world-writable -> fails closed
+    os.chmod(policy_path, 0o664)
+    with pytest.raises(DaemonError, match="policy"):
+        verify_isolated_file_permissions(
+            dcfg=dcfg, daemon_config_path=daemon_cfg_path, vault_path=vault_path
+        )
+    os.chmod(policy_path, 0o644)
+
+    # 5. Daemon config group/world-writable -> fails closed
+    os.chmod(daemon_cfg_path, 0o664)
+    with pytest.raises(DaemonError, match="daemon config"):
+        verify_isolated_file_permissions(
+            dcfg=dcfg, daemon_config_path=daemon_cfg_path, vault_path=vault_path
+        )
+    os.chmod(daemon_cfg_path, 0o644)
+
+    # 6. Vault owned by an allowed_uid -> fails closed
+    same_uid_cfg = DaemonConfig(
+        mode="isolated",
+        socket_path=str(tmp_path / "valet.sock"),
+        allowed_uids=[os.getuid()],
+        policy_path=str(policy_path),
+        audit_log=str(audit_path),
+        token_file=str(token_path),
+    )
+    with pytest.raises(DaemonError, match="owned by"):
+        verify_isolated_file_permissions(
+            dcfg=same_uid_cfg, daemon_config_path=daemon_cfg_path, vault_path=vault_path
+        )
