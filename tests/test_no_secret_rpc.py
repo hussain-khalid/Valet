@@ -83,7 +83,11 @@ async def _exercise_app_routes(
     variants: list[str],
     is_agent: bool,
 ) -> None:
-    routes = [r for r in app.routes if isinstance(r, Route)]
+    routes: list[Route] = []
+    for r in app.routes:
+        if not isinstance(r, Route):
+            raise AssertionError(f"Unsupported route/mount type in app.routes: {type(r).__name__}")
+        routes.append(r)
     assert routes, "app must have at least one Route"
 
     async with httpx.AsyncClient(
@@ -260,3 +264,71 @@ async def test_deliberately_leaky_debug_route_fails_invariant(tmp_path: Path) ->
     leaky_app = Starlette(routes=[Route("/debug/secret", leaky_debug, methods=["GET"])])
     with pytest.raises(AssertionError, match="leaked"):
         await _exercise_app_routes(leaky_app, token=None, variants=variants, is_agent=False)
+
+
+async def test_route_enumeration_rejects_unknown_mount_type() -> None:
+    from starlette.routing import Mount
+
+    mounted = Starlette(routes=[Mount("/sub", app=Starlette())])
+    with pytest.raises(AssertionError, match="Unsupported route/mount type"):
+        await _exercise_app_routes(mounted, token=None, variants=[_FAKE_SECRET], is_agent=False)
+
+
+async def test_real_daemon_output_never_contains_token_or_secret(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+
+    from valet.daemon import create_agent_app
+
+    token = generate_session_token()
+    vault = _make_vault(tmp_path)
+    policy = _make_policy()
+    variants = _secret_variants(_FAKE_SECRET)
+
+    async def ok(_req: Request) -> JSONResponse:
+        return JSONResponse({"ok": _FAKE_SECRET})
+
+    upstream_app = Starlette(routes=[Route("/v1/charges", ok, methods=["GET"])])
+    agent_app = create_agent_app(
+        policy=policy,
+        vault=vault,
+        session_token=token,
+        upstream_scheme="http",
+        allow_insecure_upstream_for_tests=True,
+        upstream_transport=httpx.ASGITransport(app=upstream_app),
+    )
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    ucfg = uvicorn.Config(
+        agent_app, host="127.0.0.1", port=port, access_log=False, log_level="warning"
+    )
+    server = uvicorn.Server(ucfg)
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+    t = threading.Thread(target=server.run, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 5.0
+    while not server.started and t.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert server.started
+
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+            r = await client.get("/stripe/v1/charges", headers={"X-Broker-Token": token})
+            assert r.status_code == 200
+    finally:
+        server.should_exit = True
+        t.join(timeout=3.0)
+
+    captured = capfd.readouterr()
+    combined = captured.out + "\n" + captured.err
+    assert token not in combined
+    for v in variants:
+        assert v not in combined

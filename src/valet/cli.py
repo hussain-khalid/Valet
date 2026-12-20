@@ -46,16 +46,22 @@ def _default_daemon_config_path() -> Path:
     return Path("/etc/valet/daemon.yaml")
 
 
-def _fail_if_isolated_mode(cmd_name: str, replacement: str) -> None:
+def _resolve_cli_mode() -> tuple[Path, str]:
     cfg_path = _default_daemon_config_path()
     if not cfg_path.exists():
-        return
+        return cfg_path, "dev"
     try:
         dcfg = load_daemon_config(cfg_path)
     except PolicyError as exc:
         typer.echo(f"Error: failed to read daemon config {cfg_path}: {exc}", err=True)
         raise typer.Exit(code=1) from exc
-    if dcfg.mode == "isolated":
+    return cfg_path, dcfg.mode
+
+
+def _fail_if_isolated_mode(cmd_name: str, replacement: str) -> None:
+    cfg_path, mode = _resolve_cli_mode()
+    typer.echo(f"Valet config: {cfg_path} (mode={mode})", err=True)
+    if mode == "isolated":
         typer.echo(
             f"Error: plain 'valet {cmd_name}' is disabled in isolated mode; "
             f"use '{replacement}'.",

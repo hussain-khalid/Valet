@@ -59,10 +59,25 @@ class AuditLogger:
         if reason is not None:
             entry["reason"] = self._scrubber.scrub(reason)
 
-        fd = os.open(self._log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(
+            self._log_path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | nofollow,
+            0o600,
+        )
         try:
-            os.chmod(self._log_path, stat.S_IRUSR | stat.S_IWUSR)
-        except OSError:
-            pass
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"audit log {self._log_path} is not a regular file")
+            try:
+                os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise

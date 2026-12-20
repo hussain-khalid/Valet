@@ -206,6 +206,7 @@ async def test_real_unix_socket_peer_cred_allow_and_deny(tmp_path: Path) -> None
     from valet.daemon import create_unix_uvicorn_config
 
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="valet_") as sock_dir:
+        os.chmod(sock_dir, 0o700)
         sock_path = Path(sock_dir) / "a.sock"
         sock_denied = Path(sock_dir) / "d.sock"
         token = generate_session_token()
@@ -346,6 +347,29 @@ def test_plain_cli_refuses_in_isolated_mode(
         res = runner.invoke(cli.app, cmd)
         assert res.exit_code != 0
         assert "valet admin" in res.output or "valetd" in res.output
+        assert str(daemon_cfg) in res.output
+        assert "isolated" in res.output
+
+    # Ensure no --config option exists on plain CLI commands
+    for cmd_info in cli.app.registered_commands:
+        if cmd_info.callback is not None:
+            import inspect
+
+            sig = inspect.signature(cmd_info.callback)
+            assert "config" not in sig.parameters
+            assert "config_file" not in sig.parameters
+
+
+def test_valetd_refuses_to_start_without_valid_daemon_config(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from valet.daemon import daemon_app
+
+    runner = CliRunner()
+    missing_cfg = tmp_path / "missing_daemon.yaml"
+    res = runner.invoke(daemon_app, ["--config", str(missing_cfg)])
+    assert res.exit_code != 0
+    assert "daemon config" in res.output.lower() or "failed" in res.output.lower()
 
 
 def test_agent_routes_have_no_admin_routes_and_admin_socket_0600(tmp_path: Path) -> None:

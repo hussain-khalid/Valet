@@ -103,9 +103,7 @@ def _check_parent_dirs(label: str, path: Path, allowed_uids: list[int]) -> None:
                 f"parent directory {parent} of {label} file is owned by allowed agent uid "
                 f"{st.st_uid}"
             )
-        # Allow root-owned sticky-bit directories like /tmp (01777)
-        is_sticky_root = st.st_uid == 0 and bool(mode & stat.S_ISVTX)
-        if (mode & (stat.S_IWGRP | stat.S_IWOTH)) and not is_sticky_root:
+        if mode & (stat.S_IWGRP | stat.S_IWOTH):
             raise DaemonError(
                 f"parent directory {parent} of {label} file is group/world writable ({oct(mode)})"
             )
@@ -214,6 +212,7 @@ def create_unix_uvicorn_config(
         app,
         uds=str(sock_path),
         http=PeerCredH11Protocol,
+        access_log=False,
         log_level=log_level,
     )
 
@@ -323,36 +322,24 @@ def create_admin_app(*, vault: Vault, policy: PolicyConfig) -> Starlette:
 @daemon_app.command("run")
 def run_daemon(
     config_file: Annotated[
-        Path | None,
+        Path,
         typer.Option("--config", "-c", help="Path to daemon YAML config."),
-    ] = None,
-    policy: Annotated[
-        Path, typer.Option("--policy", "-p", help="Path to YAML policy file.")
-    ] = Path("policy.yaml"),
-    host: Annotated[str, typer.Option("--host", help="Bind host for TCP dev mode.")] = "127.0.0.1",
-    port: Annotated[int, typer.Option("--port", help="Bind port for TCP dev mode.")] = 8443,
-    unix_socket: Annotated[
-        Path | None,
-        typer.Option("--unix-socket", help="Bind agent-facing Unix domain socket."),
-    ] = None,
-    dev: Annotated[
-        bool,
-        typer.Option("--dev", help="Run in dev/compat mode (same user, not a sandbox)."),
-    ] = False,
+    ] = Path("/etc/valet/daemon.yaml"),
+    host: Annotated[str, typer.Option("--host", help="Bind host for TCP dev/container mode.")] = (
+        "127.0.0.1"
+    ),
+    port: Annotated[int, typer.Option("--port", help="Bind port for TCP dev/container mode.")] = (
+        8443
+    ),
 ) -> None:
-    """Start the valetd daemon."""
-    if config_file is not None:
-        try:
-            dcfg = load_daemon_config(config_file)
-        except PolicyError as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
-    else:
-        dcfg = DaemonConfig(
-            mode="dev" if dev else "isolated",
-            socket_path=str(unix_socket) if unix_socket else None,
-            policy_path=str(policy),
-        )
+    """Start the valetd daemon (requires a valid daemon config file)."""
+    try:
+        dcfg = load_daemon_config(config_file)
+    except PolicyError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(f"valetd config: {config_file} (mode={dcfg.mode})")
 
     if dcfg.mode == "dev":
         typer.echo(f"WARNING: {DEV_MODE_WARNING}", err=True)
@@ -389,6 +376,17 @@ def run_daemon(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
+    async def _periodic_perm_watch(server: uvicorn.Server, interval: float = 60.0) -> None:
+        while not server.should_exit:
+            await asyncio.sleep(interval)
+            if dcfg.mode == "isolated":
+                try:
+                    verify_isolated_file_permissions(dcfg=dcfg, daemon_config_path=config_file)
+                except DaemonError as exc:
+                    _LOGGER.error("periodic permission check failed, shutting down: %s", exc)
+                    server.should_exit = True
+                    return
+
     if dcfg.socket_path is not None:
         sock_path = Path(dcfg.socket_path)
         if sock_path.exists():
@@ -403,6 +401,7 @@ def run_daemon(
         async def _startup_with_perms(sockets: list[object] | None = None) -> None:
             await orig_startup(sockets=sockets)  # type: ignore[arg-type]
             set_unix_socket_permissions(sock_path, 0o660)
+            asyncio.create_task(_periodic_perm_watch(server))
 
         server.startup = _startup_with_perms  # type: ignore[method-assign]
         server.run()
@@ -411,7 +410,18 @@ def run_daemon(
     typer.echo(f"valetd URL: http://{host}:{port}/<alias>/<path>")
     typer.echo(f"Session token file: {token_path}")
     typer.echo(f"Audit log: {logger.log_path}")
-    uvicorn.run(agent_app, host=host, port=port, log_level="warning")
+    ucfg_tcp = uvicorn.Config(
+        agent_app, host=host, port=port, access_log=False, log_level="warning"
+    )
+    server_tcp = uvicorn.Server(ucfg_tcp)
+    orig_tcp_startup = server_tcp.startup
+
+    async def _tcp_startup(sockets: list[object] | None = None) -> None:
+        await orig_tcp_startup(sockets=sockets)  # type: ignore[arg-type]
+        asyncio.create_task(_periodic_perm_watch(server_tcp))
+
+    server_tcp.startup = _tcp_startup  # type: ignore[method-assign]
+    server_tcp.run()
 
 
 if __name__ == "__main__":

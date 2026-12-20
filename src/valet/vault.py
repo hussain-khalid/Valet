@@ -60,16 +60,41 @@ def _ensure_private_dir(path: Path) -> None:
 
 def _write_private_file(path: Path, data: str) -> None:
     _ensure_private_dir(path.parent)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o600)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise VaultError(f"vault file {path} is not a regular file")
+        try:
+            os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(data)
     except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         raise
+
+
+def _read_private_file(path: Path) -> str:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, os.O_RDONLY | nofollow)
     try:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:
-        pass
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise VaultError(f"vault file {path} is not a regular file")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 class VaultBackend(Protocol):
@@ -213,7 +238,7 @@ class EncryptedFileBackend:
             return {}, salt, _KDF_ITERATIONS
 
         try:
-            envelope = json.loads(self._vault_path.read_text(encoding="utf-8"))
+            envelope = json.loads(_read_private_file(self._vault_path))
             salt = base64.b64decode(envelope["salt"])
             iterations = int(envelope["iterations"])
             ciphertext = envelope["ciphertext"].encode("utf-8")

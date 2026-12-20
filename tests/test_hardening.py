@@ -208,3 +208,45 @@ def test_isolated_self_check_rejects_symlinks_and_writable_parent_dirs(tmp_path:
         verify_isolated_file_permissions(
             dcfg=same_uid_cfg, daemon_config_path=daemon_cfg_path, vault_path=vault_path
         )
+
+    # 4. Sticky-bit world-writable directory (e.g. mode 0o1777) must STILL be rejected
+    sticky_dir = tmp_path / "sticky"
+    sticky_dir.mkdir()
+    os.chmod(sticky_dir, 0o1777)
+    sticky_vault = sticky_dir / "vault.enc"
+    sticky_vault.write_text("data", encoding="utf-8")
+    os.chmod(sticky_vault, 0o600)
+    with pytest.raises(DaemonError, match="directory"):
+        verify_isolated_file_permissions(
+            dcfg=dcfg, daemon_config_path=daemon_cfg_path, vault_path=sticky_vault
+        )
+
+
+def test_vault_and_audit_reject_symlinks_via_nofollow(tmp_path: Path) -> None:
+    from valet.audit import AuditLogger
+    from valet.vault import EncryptedFileBackend, VaultError
+
+    real_audit = tmp_path / "real_audit.jsonl"
+    real_audit.write_text("", encoding="utf-8")
+    link_audit = tmp_path / "link_audit.jsonl"
+    link_audit.symlink_to(real_audit)
+    logger = AuditLogger(log_path=link_audit)
+    with pytest.raises(OSError):
+        logger.log(
+            alias="stripe",
+            mode="http",
+            target="/v1/charges",
+            status=200,
+            caller="test",
+            decision="allowed",
+        )
+
+    real_vault = tmp_path / "real_vault.enc"
+    real_vault.write_text("{}", encoding="utf-8")
+    link_vault = tmp_path / "link_vault.enc"
+    link_vault.symlink_to(real_vault)
+    backend = EncryptedFileBackend(
+        vault_path=link_vault, passphrase_provider=lambda _c: "test-pw"
+    )
+    with pytest.raises(VaultError):
+        backend.retrieve("stripe")
