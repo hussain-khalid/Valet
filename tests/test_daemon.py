@@ -327,12 +327,20 @@ async def test_isolated_mode_empty_uids_denies_all_and_refuses_tcp_without_conta
         assert r.status_code == 403
 
 
-def test_plain_cli_refuses_in_isolated_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_plain_cli_refuses_in_isolated_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from typer.testing import CliRunner
 
     from valet import cli
 
-    monkeypatch.setenv("VALET_MODE", "isolated")
+    daemon_cfg = tmp_path / "daemon.yaml"
+    daemon_cfg.write_text("version: 1\nmode: isolated\n", encoding="utf-8")
+
+    # Env var alone does NOT control mode; daemon config file does
+    monkeypatch.setenv("VALET_MODE", "dev")
+    monkeypatch.setattr(cli, "_default_daemon_config_path", lambda: daemon_cfg)
+
     runner = CliRunner()
     for cmd in (["add", "stripe"], ["remove", "stripe"], ["serve"]):
         res = runner.invoke(cli.app, cmd)

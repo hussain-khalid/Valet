@@ -16,6 +16,9 @@
 
 Real adversarial isolation requires running the broker as a separate OS user or container, with the agent reaching it over a socket it cannot inspect. This is a documented future path, not a v1 claim.
 
+> [!IMPORTANT]
+> In isolated mode, **OS file ownership and permissions** (vault, audit log, token, policy, and daemon config owned by `_valet` / `root`, unreadable/unwritable by the agent UID) are the real security boundary—not CLI checks or environment variables.
+
 ## Quickstart
 
 ### 1. Install

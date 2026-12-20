@@ -90,10 +90,42 @@ def apply_process_hardening(*, enable_ptrace_deny: bool = True) -> None:
         _LOGGER.warning("mlockall failed or is not permitted; secret pages may be swappable")
 
 
+def _check_parent_dirs(label: str, path: Path, allowed_uids: list[int]) -> None:
+    """Verify no parent directory of *path* is writable by allowed_uids or group/world."""
+    for parent in path.resolve().parents:
+        try:
+            st = os.stat(parent)
+        except OSError:
+            continue
+        mode = stat.S_IMODE(st.st_mode)
+        if st.st_uid in allowed_uids:
+            raise DaemonError(
+                f"parent directory {parent} of {label} file is owned by allowed agent uid "
+                f"{st.st_uid}"
+            )
+        # Allow root-owned sticky-bit directories like /tmp (01777)
+        is_sticky_root = st.st_uid == 0 and bool(mode & stat.S_ISVTX)
+        if (mode & (stat.S_IWGRP | stat.S_IWOTH)) and not is_sticky_root:
+            raise DaemonError(
+                f"parent directory {parent} of {label} file is group/world writable ({oct(mode)})"
+            )
+
+
+def _check_no_symlink(label: str, path: Path) -> os.stat_result | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        raise DaemonError(f"{label} file {path} must not be a symlink")
+    return st
+
+
 def _check_secret_file_perms(label: str, path: Path, allowed_uids: list[int]) -> None:
-    if not path.exists():
+    _check_parent_dirs(label, path, allowed_uids)
+    st = _check_no_symlink(label, path)
+    if st is None:
         return
-    st = os.stat(path)
     mode = stat.S_IMODE(st.st_mode)
     if st.st_uid in allowed_uids:
         raise DaemonError(f"{label} file {path} is owned by allowed agent uid {st.st_uid}")
@@ -105,9 +137,10 @@ def _check_secret_file_perms(label: str, path: Path, allowed_uids: list[int]) ->
 
 
 def _check_config_file_perms(label: str, path: Path, allowed_uids: list[int]) -> None:
-    if not path.exists():
+    _check_parent_dirs(label, path, allowed_uids)
+    st = _check_no_symlink(label, path)
+    if st is None:
         return
-    st = os.stat(path)
     mode = stat.S_IMODE(st.st_mode)
     if st.st_uid in allowed_uids:
         raise DaemonError(f"{label} file {path} is owned by allowed agent uid {st.st_uid}")
@@ -143,6 +176,10 @@ def verify_isolated_file_permissions(
     _check_config_file_perms("policy", resolved_policy, allowed_uids)
     if daemon_config_path is not None:
         _check_config_file_perms("daemon config", daemon_config_path, allowed_uids)
+    if dcfg.socket_path is not None:
+        sock_path = Path(dcfg.socket_path)
+        _check_parent_dirs("socket", sock_path, allowed_uids)
+        _check_no_symlink("socket", sock_path)
 
 
 class PeerCredH11Protocol(H11Protocol):

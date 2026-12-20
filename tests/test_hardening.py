@@ -143,3 +143,68 @@ def test_isolated_self_check_rejects_bad_vault_audit_token_and_config_perms(
         verify_isolated_file_permissions(
             dcfg=same_uid_cfg, daemon_config_path=daemon_cfg_path, vault_path=vault_path
         )
+
+
+def test_isolated_self_check_rejects_symlinks_and_writable_parent_dirs(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    os.chmod(state_dir, 0o700)
+
+    policy_path = state_dir / "policy.yaml"
+    daemon_cfg_path = state_dir / "daemon.yaml"
+    vault_path = state_dir / "vault.enc"
+    audit_path = state_dir / "audit.jsonl"
+    token_path = state_dir / "session.token"
+    sock_path = state_dir / "valet.sock"
+
+    for p in (policy_path, daemon_cfg_path):
+        p.write_text("version: 1\n", encoding="utf-8")
+        os.chmod(p, 0o644)
+    for p in (vault_path, audit_path, token_path):
+        p.write_text("data", encoding="utf-8")
+        os.chmod(p, 0o600)
+
+    other_uid = os.getuid() + 1000
+    dcfg = DaemonConfig(
+        mode="isolated",
+        socket_path=str(sock_path),
+        allowed_uids=[other_uid],
+        policy_path=str(policy_path),
+        audit_log=str(audit_path),
+        token_file=str(token_path),
+    )
+
+    # 1. Symlinked vault file -> fails closed
+    real_vault = state_dir / "real_vault.enc"
+    real_vault.write_text("data", encoding="utf-8")
+    os.chmod(real_vault, 0o600)
+    vault_path.unlink()
+    vault_path.symlink_to(real_vault)
+    with pytest.raises(DaemonError, match="symlink"):
+        verify_isolated_file_permissions(
+            dcfg=dcfg, daemon_config_path=daemon_cfg_path, vault_path=vault_path
+        )
+    vault_path.unlink()
+    real_vault.rename(vault_path)
+
+    # 2. Group/world-writable parent directory -> fails closed
+    os.chmod(state_dir, 0o775)
+    with pytest.raises(DaemonError, match="directory"):
+        verify_isolated_file_permissions(
+            dcfg=dcfg, daemon_config_path=daemon_cfg_path, vault_path=vault_path
+        )
+    os.chmod(state_dir, 0o700)
+
+    # 3. Parent directory owned by allowed_uid -> fails closed
+    same_uid_cfg = DaemonConfig(
+        mode="isolated",
+        socket_path=str(sock_path),
+        allowed_uids=[os.getuid()],
+        policy_path=str(policy_path),
+        audit_log=str(audit_path),
+        token_file=str(token_path),
+    )
+    with pytest.raises(DaemonError, match="owned by"):
+        verify_isolated_file_permissions(
+            dcfg=same_uid_cfg, daemon_config_path=daemon_cfg_path, vault_path=vault_path
+        )

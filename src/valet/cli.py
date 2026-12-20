@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import getpass
-import os
 import sys
 from pathlib import Path
 from typing import Annotated
@@ -17,7 +16,7 @@ from valet.auth import (
     set_unix_socket_permissions,
     write_session_token,
 )
-from valet.config import PolicyError, load_policy
+from valet.config import PolicyError, load_daemon_config, load_policy
 from valet.execwrap import ExecConfig, ExecError, run_exec
 from valet.proxy import ProxyConfig, create_proxy_app
 from valet.vault import Vault, VaultError, validate_alias
@@ -43,8 +42,20 @@ def _stdin_is_tty() -> bool:
     return sys.stdin.isatty()
 
 
+def _default_daemon_config_path() -> Path:
+    return Path("/etc/valet/daemon.yaml")
+
+
 def _fail_if_isolated_mode(cmd_name: str, replacement: str) -> None:
-    if os.environ.get("VALET_MODE", "").strip().lower() == "isolated":
+    cfg_path = _default_daemon_config_path()
+    if not cfg_path.exists():
+        return
+    try:
+        dcfg = load_daemon_config(cfg_path)
+    except PolicyError as exc:
+        typer.echo(f"Error: failed to read daemon config {cfg_path}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if dcfg.mode == "isolated":
         typer.echo(
             f"Error: plain 'valet {cmd_name}' is disabled in isolated mode; "
             f"use '{replacement}'.",
