@@ -22,6 +22,7 @@ from valet.auth import (
     verify_session_token,
 )
 from valet.config import AliasPolicy, PolicyConfig
+from valet.minter import MinterError, build_minter
 from valet.scrubber import Scrubber, StreamScrubber
 from valet.vault import Vault, VaultError
 
@@ -422,6 +423,21 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
         if alias not in known_secrets:
             known_secrets[alias] = secret
 
+        effective_secret = secret
+        if alias_policy.minter is not None:
+            try:
+                effective_secret = await build_minter(alias_policy.minter).mint(secret)
+                known_secrets[f"{alias}_minted"] = effective_secret
+            except MinterError:
+                _audit(
+                    alias=alias,
+                    target=target_display,
+                    status=502,
+                    decision="denied",
+                    reason="token_mint_failed",
+                )
+                return JSONResponse({"error": "failed to mint short-lived token"}, status_code=502)
+
         inject_header_name = (
             alias_policy.inject.name if alias_policy.inject.type == "header" else None
         )
@@ -433,7 +449,7 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
             upstream_path,
             request.url.query,
         )
-        upstream_url = _inject_credential(alias_policy, secret, headers, upstream_url)
+        upstream_url = _inject_credential(alias_policy, effective_secret, headers, upstream_url)
 
         # 6. Forward request with manual redirect enforcement & streaming scrub
         timeout = httpx.Timeout(config.request_timeout_seconds)

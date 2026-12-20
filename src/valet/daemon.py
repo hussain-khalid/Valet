@@ -193,6 +193,25 @@ def verify_isolated_file_permissions(
         _check_no_symlink("socket", sock_path)
 
 
+def validate_strict_mode_startup(
+    *,
+    dcfg: DaemonConfig,
+    policy: PolicyConfig,
+    daemon_config_path: Path | None = None,
+    vault_path: Path | None = None,
+) -> None:
+    """Enforce strict-mode invariants: isolated mode only and passing 7b file checks."""
+    if not (dcfg.strict or policy.strict):
+        return
+    if dcfg.mode != "isolated":
+        raise DaemonError("strict mode requires isolated mode (refusing to start in dev mode)")
+    verify_isolated_file_permissions(
+        dcfg=dcfg,
+        daemon_config_path=daemon_config_path,
+        vault_path=vault_path,
+    )
+
+
 class PeerCredH11Protocol(H11Protocol):
     """Uvicorn H11Protocol that attaches Unix socket PeerCredentials to ASGI scope."""
 
@@ -376,6 +395,16 @@ def run_daemon(
     try:
         loaded_policy = load_policy(dcfg.policy_path)
     except PolicyError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    try:
+        validate_strict_mode_startup(
+            dcfg=dcfg,
+            policy=loaded_policy,
+            daemon_config_path=config_file,
+        )
+    except DaemonError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 

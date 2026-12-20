@@ -183,6 +183,23 @@ class ExecPolicy(BaseModel):
         return v
 
 
+class MinterPolicy(BaseModel):
+    """Optional short-lived token minter configuration for an alias."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["github_app"]
+    app_id: str
+    installation_id: str
+
+    @field_validator("app_id", "installation_id")
+    @classmethod
+    def _validate_non_empty(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("minter app_id and installation_id must be non-empty")
+        return v.strip()
+
+
 class AliasPolicy(BaseModel):
     """Policy for a single credential alias."""
 
@@ -192,6 +209,7 @@ class AliasPolicy(BaseModel):
     allow_ip_literals: bool = False
     inject: InjectPolicy | None = None
     exec: ExecPolicy | None = None
+    minter: MinterPolicy | None = None
 
     @field_validator("allowed_hosts")
     @classmethod
@@ -239,6 +257,7 @@ class PolicyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     version: Literal[1]
+    strict: bool = False
     aliases: dict[str, AliasPolicy] = Field(default_factory=dict)
 
     @field_validator("aliases")

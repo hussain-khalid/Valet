@@ -38,6 +38,7 @@ class ExecConfig:
     timeout_seconds: float = 30.0
     max_output_bytes: int = 1024 * 1024
     trusted_path: str = _DEFAULT_SANDBOX_PATH
+    strict: bool = False
 
 
 @dataclass(slots=True)
@@ -182,6 +183,12 @@ def run_exec(alias: str, argv: list[str], config: ExecConfig) -> ExecResult:
                 decision=decision,  # type: ignore[arg-type]
                 reason=reason,
             )
+
+    if config.strict or config.policy.strict:
+        _audit(None, "denied", "strict_mode_exec_disabled")
+        raise ExecError(
+            "exec is disabled in strict mode; use proxy mode or short-lived tokens"
+        )
 
     if not argv or any(not arg for arg in argv):
         _audit(None, "denied", "empty_command")
