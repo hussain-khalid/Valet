@@ -38,7 +38,7 @@ class ExecConfig:
     timeout_seconds: float = 30.0
     max_output_bytes: int = 1024 * 1024
     trusted_path: str = _DEFAULT_SANDBOX_PATH
-    strict: bool = False
+    strict: bool = True
 
 
 @dataclass(slots=True)

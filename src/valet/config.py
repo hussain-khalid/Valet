@@ -257,7 +257,7 @@ class PolicyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     version: Literal[1]
-    strict: bool = False
+    strict: bool = True
     aliases: dict[str, AliasPolicy] = Field(default_factory=dict)
 
     @field_validator("aliases")
@@ -309,7 +309,7 @@ class DaemonConfig(BaseModel):
     token_file: str | None = None
     audit_log: str | None = None
     vault_passphrase_file: str | None = None
-    strict: bool = False
+    strict: bool = True
 
     @model_validator(mode="after")
     def _validate_passphrase_file(self) -> DaemonConfig:

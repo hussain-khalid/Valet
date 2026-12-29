@@ -84,6 +84,7 @@ async def test_proxy_and_exec_audit_decisions_and_no_secret_leaks(tmp_path: Path
     policy = PolicyConfig.model_validate(
         {
             "version": 1,
+            "strict": False,
             "aliases": {
                 "stripe": {
                     "allowed_hosts": ["api.stripe.com"],
@@ -144,6 +145,7 @@ async def test_proxy_and_exec_audit_decisions_and_no_secret_leaks(tmp_path: Path
         audit_logger=logger,
         session_id="agent-1",
         trusted_path=f"{Path(py).parent}:/usr/bin:/bin",
+        strict=False,
     )
     res = run_exec("stripe", [py, "-c", "import os; print(os.environ['STRIPE_API_KEY'])"], exec_cfg)
     assert res.exit_code == 0

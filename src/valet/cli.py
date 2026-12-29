@@ -286,6 +286,7 @@ def exec_command(
                 vault=vault,
                 audit_logger=logger,
                 timeout_seconds=timeout,
+                strict=loaded_policy.strict,
             ),
         )
     except ExecError as exc:

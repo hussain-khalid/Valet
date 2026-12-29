@@ -22,6 +22,7 @@ from valet.auth import (
     verify_session_token,
 )
 from valet.config import AliasPolicy, PolicyConfig
+from valet.execwrap import ExecConfig, ExecError, run_exec
 from valet.minter import MinterError, build_minter
 from valet.scrubber import Scrubber, StreamScrubber
 from valet.vault import Vault, VaultError
@@ -58,6 +59,7 @@ class ProxyConfig:
     max_request_bytes: int = 10 * 1024 * 1024
     request_timeout_seconds: float = 30.0
     max_redirects: int = 5
+    strict: bool = True
     # Peer credential allowlist for Unix domain sockets
     allowed_uids: list[int] | None = None
     allowed_gids: list[int] | None = None
@@ -233,13 +235,33 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
                 reason=reason,
             )
 
-    async def handle_proxy(request: Request) -> Response:
+    def _audit_exec(
+        *,
+        alias: str,
+        target: str,
+        status: int | None,
+        decision: str,
+        reason: str | None = None,
+    ) -> None:
+        if config.audit_logger is not None:
+            config.audit_logger.log(
+                alias=alias,
+                mode="exec",
+                target=target,
+                status=status,
+                caller=config.session_id,
+                decision=decision,  # type: ignore[arg-type]
+                reason=reason,
+            )
+
+    def _authenticate_caller(request: Request, *, mode: str = "http") -> Response | None:
+        audit_fn = _audit if mode == "http" else _audit_exec
         # -1. Peer credential check (when configured for Unix domain socket)
         if config.allowed_uids is not None or config.allowed_gids is not None:
             resolver = config.peer_cred_resolver or resolve_peer_credentials_from_scope
             creds = resolver(request.scope)
             if creds is None:
-                _audit(
+                audit_fn(
                     alias="-",
                     target=request.url.path,
                     status=403,
@@ -248,7 +270,7 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
                 )
                 return JSONResponse({"error": "unauthorized peer"}, status_code=403)
             if config.allowed_uids is not None and creds.uid not in config.allowed_uids:
-                _audit(
+                audit_fn(
                     alias="-",
                     target=request.url.path,
                     status=403,
@@ -257,7 +279,7 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
                 )
                 return JSONResponse({"error": "unauthorized peer"}, status_code=403)
             if config.allowed_gids is not None and creds.gid not in config.allowed_gids:
-                _audit(
+                audit_fn(
                     alias="-",
                     target=request.url.path,
                     status=403,
@@ -270,7 +292,7 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
         if not _is_valid_local_host_header(
             request.headers.get("host"), config.allowed_host_headers
         ):
-            _audit(
+            audit_fn(
                 alias="-",
                 target=request.url.path,
                 status=403,
@@ -285,7 +307,7 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
             if not config.session_token or not verify_session_token(
                 provided, config.session_token
             ):
-                _audit(
+                audit_fn(
                     alias="-",
                     target=request.url.path,
                     status=401,
@@ -293,6 +315,77 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
                     reason="unauthorized",
                 )
                 return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return None
+
+    async def handle_exec(request: Request) -> Response:
+        auth_err = _authenticate_caller(request, mode="exec")
+        if auth_err is not None:
+            return auth_err
+
+        alias = request.path_params.get("alias", "")
+        try:
+            payload = await request.json()
+        except Exception:
+            _audit_exec(
+                alias=alias or "-",
+                target=request.url.path,
+                status=400,
+                decision="denied",
+                reason="invalid_json",
+            )
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+
+        if not isinstance(payload, dict) or not isinstance(payload.get("argv"), list):
+            _audit_exec(
+                alias=alias or "-",
+                target=request.url.path,
+                status=400,
+                decision="denied",
+                reason="invalid_argv",
+            )
+            return JSONResponse(
+                {"error": "body must be JSON object with 'argv' list"}, status_code=400
+            )
+
+        argv = payload["argv"]
+        if not all(isinstance(arg, str) for arg in argv):
+            _audit_exec(
+                alias=alias or "-",
+                target=request.url.path,
+                status=400,
+                decision="denied",
+                reason="invalid_argv",
+            )
+            return JSONResponse({"error": "'argv' entries must be strings"}, status_code=400)
+
+        try:
+            res = run_exec(
+                alias=alias,
+                argv=argv,
+                config=ExecConfig(
+                    policy=config.policy,
+                    vault=config.vault,
+                    audit_logger=config.audit_logger,
+                    session_id=config.session_id,
+                    strict=config.strict or config.policy.strict,
+                ),
+            )
+        except ExecError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+
+        return JSONResponse(
+            {
+                "exit_code": res.exit_code,
+                "stdout": res.stdout,
+                "stderr": res.stderr,
+                "truncated": res.truncated,
+            }
+        )
+
+    async def handle_proxy(request: Request) -> Response:
+        auth_err = _authenticate_caller(request, mode="http")
+        if auth_err is not None:
+            return auth_err
 
         # 1b. Reject duplicate Authorization headers
         if len(request.headers.getlist("authorization")) > 1:
@@ -633,6 +726,7 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
     all_methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
     return Starlette(
         routes=[
+            Route("/_valet/exec/{alias}", handle_exec, methods=["POST"]),
             Route("/{path:path}", handle_proxy, methods=all_methods),
             Route("/", handle_proxy, methods=all_methods),
         ]

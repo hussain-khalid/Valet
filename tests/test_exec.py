@@ -23,6 +23,7 @@ def _make_exec_policy(py_bin: str) -> PolicyConfig:
     return PolicyConfig.model_validate(
         {
             "version": 1,
+            "strict": False,
             "aliases": {
                 "stripe": {
                     "exec": {
@@ -58,6 +59,7 @@ def test_allowed_command_runs_with_sanitized_env(
         vault=_make_vault(tmp_path),
         audit_logger=AuditLogger(log_path=tmp_path / "audit.jsonl"),
         trusted_path=f"{Path(py).parent}:/usr/bin:/bin",
+        strict=False,
     )
 
     code = (
@@ -77,6 +79,7 @@ def test_refuses_shell_env_and_unlisted_commands(tmp_path: Path) -> None:
         policy=_make_exec_policy(py),
         vault=_make_vault(tmp_path),
         trusted_path=f"{Path(py).parent}:/usr/bin:/bin",
+        strict=False,
     )
 
     for bad_cmd in (
@@ -104,6 +107,7 @@ def test_path_hijack_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     policy = PolicyConfig.model_validate(
         {
             "version": 1,
+            "strict": False,
             "aliases": {
                 "stripe": {
                     "exec": {
@@ -118,6 +122,7 @@ def test_path_hijack_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         policy=policy,
         vault=_make_vault(tmp_path),
         trusted_path="/usr/bin:/bin",
+        strict=False,
     )
     with pytest.raises(ExecError):
         run_exec("stripe", ["mytool", "status"], cfg)
@@ -129,6 +134,7 @@ def test_scrubs_raw_and_encoded_secret_and_preserves_exit_code(tmp_path: Path) -
         policy=_make_exec_policy(py),
         vault=_make_vault(tmp_path),
         trusted_path=f"{Path(py).parent}:/usr/bin:/bin",
+        strict=False,
     )
 
     # Raw secret printed to stdout & stderr + non-zero exit code 42
@@ -169,6 +175,7 @@ def test_timeout_and_output_cap(tmp_path: Path) -> None:
         vault=vault,
         timeout_seconds=0.2,
         trusted_path=f"{Path(py).parent}:/usr/bin:/bin",
+        strict=False,
     )
     with pytest.raises(ExecError, match="timed out"):
         run_exec("stripe", [py, "-c", "import time; time.sleep(2)"], cfg_timeout)
@@ -178,6 +185,7 @@ def test_timeout_and_output_cap(tmp_path: Path) -> None:
         vault=vault,
         max_output_bytes=64,
         trusted_path=f"{Path(py).parent}:/usr/bin:/bin",
+        strict=False,
     )
     res_cap = run_exec("stripe", [py, "-c", "print('A' * 500)"], cfg_cap)
     assert res_cap.truncated is True
@@ -190,6 +198,7 @@ def test_cli_exec_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     policy_path.write_text(
         f"""
 version: 1
+strict: false
 aliases:
   stripe:
     exec:
@@ -233,6 +242,7 @@ def test_timeout_kills_entire_process_group(tmp_path: Path) -> None:
         vault=_make_vault(tmp_path),
         timeout_seconds=0.3,
         trusted_path=f"{Path(py).parent}:/usr/bin:/bin",
+        strict=False,
     )
 
     code = (
@@ -270,6 +280,7 @@ def test_output_cap_kills_process_group(tmp_path: Path) -> None:
         max_output_bytes=64,
         timeout_seconds=10.0,
         trusted_path=f"{Path(py).parent}:/usr/bin:/bin",
+        strict=False,
     )
 
     code = (
@@ -310,6 +321,7 @@ def test_sigterm_kills_process_group(tmp_path: Path) -> None:
         vault=_make_vault(tmp_path),
         timeout_seconds=10.0,
         trusted_path=f"{Path(py).parent}:/usr/bin:/bin",
+        strict=False,
     )
 
     def _send_sigterm() -> None:
@@ -348,6 +360,7 @@ def test_denied_flags_enforced(tmp_path: Path) -> None:
     policy = PolicyConfig.model_validate(
         {
             "version": 1,
+            "strict": False,
             "aliases": {
                 "stripe": {
                     "exec": {
@@ -367,6 +380,7 @@ def test_denied_flags_enforced(tmp_path: Path) -> None:
         policy=policy,
         vault=_make_vault(tmp_path),
         trusted_path=f"{Path(py).parent}:/usr/bin:/bin",
+        strict=False,
     )
 
     ok = run_exec("stripe", [py, "-c", "print('ok')"], cfg)

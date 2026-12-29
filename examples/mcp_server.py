@@ -1,4 +1,4 @@
-"""Minimal stdio MCP server wrapping valet HTTP proxy and `valet exec`."""
+"""Stdio MCP server wrapping valetd over its Unix socket or HTTP proxy (fail-closed)."""
 
 from __future__ import annotations
 
@@ -10,17 +10,48 @@ from typing import Any
 
 import httpx
 
-from valet.audit import AuditLogger
-from valet.config import load_policy
-from valet.execwrap import ExecConfig, ExecError, run_exec
-from valet.vault import Vault, default_data_dir
+
+def _default_token_file() -> Path:
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    return base / "valet" / "session.token"
 
 
 def _read_session_token() -> str:
     token_file = Path(
-        os.environ.get("VALET_TOKEN_FILE", str(default_data_dir() / "session.token"))
+        os.environ.get("VALET_TOKEN_FILE", str(_default_token_file()))
     ).expanduser()
-    return token_file.read_text(encoding="utf-8").strip()
+    try:
+        token = token_file.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"failed to read valetd session token {token_file}: {exc}") from exc
+    if not token:
+        raise RuntimeError(f"empty valetd session token in {token_file}")
+    return token
+
+
+def _build_client(
+    *,
+    socket_path: str | Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Client:
+    if transport is not None:
+        return httpx.Client(transport=transport, timeout=30.0)
+    resolved_sock = socket_path or os.environ.get("VALET_SOCKET_PATH")
+    if resolved_sock:
+        return httpx.Client(transport=httpx.HTTPTransport(uds=str(resolved_sock)), timeout=30.0)
+    return httpx.Client(timeout=30.0)
+
+
+def _resolve_base_url(proxy_url: str | None = None, socket_path: str | Path | None = None) -> str:
+    if proxy_url:
+        return proxy_url.rstrip("/")
+    env_url = os.environ.get("VALET_PROXY_URL")
+    if env_url:
+        return env_url.rstrip("/")
+    if socket_path or os.environ.get("VALET_SOCKET_PATH"):
+        return "http://localhost"
+    return "http://127.0.0.1:8443"
 
 
 def tool_http_request(
@@ -30,24 +61,31 @@ def tool_http_request(
     body: str | None = None,
     *,
     proxy_url: str | None = None,
+    socket_path: str | Path | None = None,
     session_token: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Forward an HTTP request through the local valet proxy."""
-    base_url = (proxy_url or os.environ.get("VALET_PROXY_URL", "http://127.0.0.1:8443")).rstrip(
-        "/"
-    )
-    token = session_token if session_token is not None else _read_session_token()
+    """Forward an HTTP request through `valetd` (fail-closed if daemon is unreachable)."""
+    try:
+        token = session_token if session_token is not None else _read_session_token()
+    except RuntimeError as exc:
+        return {"error": str(exc), "status": 503}
+
+    base_url = _resolve_base_url(proxy_url, socket_path)
     clean_path = "/" + path.lstrip("/")
     url = f"{base_url}/{alias}{clean_path}"
 
-    with httpx.Client(transport=transport, timeout=30.0) as client:
-        resp = client.request(
-            method=method.upper(),
-            url=url,
-            headers={"X-Broker-Token": token},
-            content=body.encode("utf-8") if body is not None else None,
-        )
+    try:
+        with _build_client(socket_path=socket_path, transport=transport) as client:
+            resp = client.request(
+                method=method.upper(),
+                url=url,
+                headers={"X-Broker-Token": token},
+                content=body.encode("utf-8") if body is not None else None,
+            )
+    except (httpx.RequestError, OSError) as exc:
+        return {"error": f"valetd daemon unreachable: {exc}", "status": 503}
+
     return {
         "status": resp.status_code,
         "headers": dict(resp.headers),
@@ -59,40 +97,65 @@ def tool_run(
     alias: str,
     argv: list[str],
     *,
-    policy_path: Path | None = None,
-    vault: Vault | None = None,
-    audit_logger: AuditLogger | None = None,
-    trusted_path: str | None = None,
+    proxy_url: str | None = None,
+    socket_path: str | Path | None = None,
+    session_token: str | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Execute an allowlisted CLI command through `valet.execwrap`."""
-    resolved_policy = load_policy(
-        policy_path or Path(os.environ.get("VALET_POLICY", "policy.yaml"))
-    )
-    cfg = ExecConfig(
-        policy=resolved_policy,
-        vault=vault or Vault(),
-        audit_logger=audit_logger or AuditLogger(),
-    )
-    if trusted_path is not None:
-        cfg.trusted_path = trusted_path
-
+    """Forward an allowlisted CLI command to `valetd` over its socket (fail-closed)."""
     try:
-        res = run_exec(alias=alias, argv=argv, config=cfg)
-    except ExecError as exc:
+        token = session_token if session_token is not None else _read_session_token()
+    except RuntimeError as exc:
         return {"error": str(exc), "exit_code": 1, "stdout": "", "stderr": ""}
 
+    base_url = _resolve_base_url(proxy_url, socket_path)
+    url = f"{base_url}/_valet/exec/{alias}"
+
+    try:
+        with _build_client(socket_path=socket_path, transport=transport) as client:
+            resp = client.post(
+                url,
+                headers={"X-Broker-Token": token},
+                json={"argv": argv},
+            )
+    except (httpx.RequestError, OSError) as exc:
+        return {
+            "error": f"valetd daemon unreachable: {exc}",
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": "",
+        }
+
+    try:
+        data = resp.json()
+    except ValueError:
+        return {
+            "error": f"invalid response from valetd (status {resp.status_code})",
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": "",
+        }
+
+    if resp.status_code != 200:
+        return {
+            "error": data.get("error", f"valetd rejected exec (status {resp.status_code})"),
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": "",
+        }
+
     return {
-        "exit_code": res.exit_code,
-        "stdout": res.stdout,
-        "stderr": res.stderr,
-        "truncated": res.truncated,
+        "exit_code": data["exit_code"],
+        "stdout": data["stdout"],
+        "stderr": data["stderr"],
+        "truncated": data.get("truncated", False),
     }
 
 
 _TOOLS = [
     {
         "name": "http_request",
-        "description": "Send an HTTP request through the local valet proxy.",
+        "description": "Send an HTTP request through the local valetd proxy.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -106,7 +169,7 @@ _TOOLS = [
     },
     {
         "name": "run",
-        "description": "Run an allowlisted CLI command via valet exec.",
+        "description": "Run an allowlisted CLI command via valetd (refused in strict mode).",
         "inputSchema": {
             "type": "object",
             "properties": {
