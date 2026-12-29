@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 
@@ -54,6 +56,40 @@ def _resolve_base_url(proxy_url: str | None = None, socket_path: str | Path | No
     return "http://127.0.0.1:8443"
 
 
+def _validate_mcp_path(path: str) -> str | None:
+    """Validate *path* before sending to valetd (for a clear error; valetd enforces too)."""
+    if not path or any(ch.isspace() for ch in path):
+        return None
+    if "://" in path or path.startswith("//") or "//" in path:
+        return None
+    lower = path.lower()
+    if "\\" in path or "%5c" in lower or "%2f" in lower or "%25" in lower:
+        return None
+    path_only = path.split("?", 1)[0]
+    if "@" in path_only or "%40" in path_only.lower():
+        return None
+    for seg in path_only.split("/"):
+        if seg in {".", ".."} or "%2e" in seg.lower():
+            return None
+    unquoted = unquote(path_only)
+    if "\\" in unquoted or "@" in unquoted or "//" in unquoted:
+        return None
+    for seg in unquoted.split("/"):
+        if seg in {".", ".."}:
+            return None
+    normalized = "/" + path.lstrip("/")
+    if "?" in normalized:
+        p_part, q_part = normalized.split("?", 1)
+        norm_p = posixpath.normpath(p_part)
+        if p_part.endswith("/") and not norm_p.endswith("/"):
+            norm_p += "/"
+        return f"{norm_p}?{q_part}"
+    norm_p = posixpath.normpath(normalized)
+    if normalized.endswith("/") and not norm_p.endswith("/"):
+        norm_p += "/"
+    return norm_p
+
+
 def tool_http_request(
     alias: str,
     method: str,
@@ -66,13 +102,16 @@ def tool_http_request(
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
     """Forward an HTTP request through `valetd` (fail-closed if daemon is unreachable)."""
+    clean_path = _validate_mcp_path(path)
+    if clean_path is None:
+        return {"error": f"invalid or ambiguous path: {path!r}", "status": 400}
+
     try:
         token = session_token if session_token is not None else _read_session_token()
     except RuntimeError as exc:
         return {"error": str(exc), "status": 503}
 
     base_url = _resolve_base_url(proxy_url, socket_path)
-    clean_path = "/" + path.lstrip("/")
     url = f"{base_url}/{alias}{clean_path}"
 
     try:

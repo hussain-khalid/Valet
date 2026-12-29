@@ -74,11 +74,17 @@ class ProxyConfig:
 
 
 def _validate_and_normalize_path(raw_path: str, decoded_path: str) -> str | None:
-    """Validate and normalize request path, returning None if dangerous."""
+    """Validate and normalize request path, returning None if ambiguous or dangerous."""
+    if not raw_path.startswith("/") or not decoded_path.startswith("/"):
+        return None
     raw_lower = raw_path.lower()
-    if raw_path.startswith("//") or decoded_path.startswith("//"):
+    if "//" in raw_path or "//" in decoded_path:
+        return None
+    if "://" in raw_path or "://" in decoded_path:
         return None
     if "\\" in raw_path or "\\" in decoded_path or "%5c" in raw_lower:
+        return None
+    if "%2f" in raw_lower or "%25" in raw_lower:
         return None
     if "@" in raw_path or "@" in decoded_path or "%40" in raw_lower:
         return None
@@ -88,11 +94,13 @@ def _validate_and_normalize_path(raw_path: str, decoded_path: str) -> str | None
             return None
 
     unquoted = unquote(decoded_path)
-    if "\\" in unquoted or "@" in unquoted:
-        return None
-    for seg in unquoted.split("/"):
-        if seg in {".", ".."}:
+    double_unquoted = unquote(unquoted)
+    for candidate in (unquoted, double_unquoted):
+        if "\\" in candidate or "@" in candidate or "//" in candidate or "://" in candidate:
             return None
+        for seg in candidate.split("/"):
+            if seg in {".", ".."}:
+                return None
 
     norm = posixpath.normpath(decoded_path)
     if not norm.startswith("/"):
@@ -726,7 +734,30 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
             return JSONResponse({"error": "upstream connection failed"}, status_code=502)
 
     all_methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
-    return Starlette(
+
+    class _ProxyStarlette(Starlette):
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            if scope.get("type") == "http":
+                raw_path_bytes = scope.get("raw_path")
+                raw_str = (
+                    raw_path_bytes.decode("latin-1")
+                    if isinstance(raw_path_bytes, bytes | bytearray) and raw_path_bytes
+                    else str(scope.get("path", ""))
+                )
+                if not raw_str.startswith("/"):
+                    _audit(
+                        alias="-",
+                        target=raw_str,
+                        status=400,
+                        decision="denied",
+                        reason="invalid_request_target",
+                    )
+                    resp = JSONResponse({"error": "invalid request path"}, status_code=400)
+                    await resp(scope, receive, send)
+                    return
+            await super().__call__(scope, receive, send)
+
+    return _ProxyStarlette(
         routes=[
             Route("/_valet/exec/{alias}", handle_exec, methods=["POST"]),
             Route("/{path:path}", handle_proxy, methods=all_methods),
