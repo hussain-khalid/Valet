@@ -1,20 +1,28 @@
 # valet
 
-> A local credential broker for AI coding agents that prevents accidental secret leaks and limits prompt-injection damage, with no custom CA required and a clear path to container isolation.
+> A local credential broker for AI coding agents. Dev mode stops accidental leaks and naive prompt injection; isolated mode keeps secrets out of the agent's reach entirely.
 
-## Threat Model
+## Deployment Modes
 
-**Defends against:**
-- Secrets echoed in command output, logs, or error messages
-- Prompt injection that tells the agent to exfiltrate keys to an arbitrary host
-- Agent hardcoding a secret into code or config
-- Accidental commits of secrets
+**Isolated mode is the recommended default.** Dev mode is a **compat/dev mode, not a sandbox**.
 
-**What this does NOT protect (v1):**
-- An agent actively trying to break out while running as the **same OS user** as the broker (it can inspect `/proc`, process memory, config files)
-- A compromised host
+| Mode | Protects against | Does NOT protect against |
+|---|---|---|
+| **Dev mode** (same user) | Accidental leaks, `.env` reads, naive prompt injection | An agent deliberately attacking the broker |
+| **Isolated: separate user** | Agent reading the vault, broker memory, config, or audit log | Root-level compromise of the machine |
+| **Isolated: container sidecar** | All of the above, plus direct exfiltration (agent has no other network path) | Container escape; kernel bugs |
+| **Remote broker** (future) | Secrets never exist on the dev machine | A compromised broker host |
 
-Real adversarial isolation requires running the broker as a separate OS user or container, with the agent reaching it over a socket it cannot inspect. This is a documented future path, not a v1 claim.
+### Which mode should I use?
+
+- **Running an untrusted or autonomous coding agent (recommended):** Use **Isolated: container sidecar** ([deploy/README.md](deploy/README.md)) so the agent has no direct internet route and no path to the vault, or **Isolated: separate user** ([deploy/install.md](deploy/install.md)) on Linux/macOS hosts. Enable `strict: true` for proxy-only enforcement with short-lived tokens.
+- **Quick local testing / same-user compatibility:** Use **Dev mode** (`valetd --dev` or `valet serve`), understanding it is **compat/dev, not a sandbox**—a process running as the same OS user can inspect broker memory, config, and files.
+
+## Threat Model (Per Mode)
+
+- **Dev mode (same OS user):** Defends against secrets echoed in command output/logs, naive prompt injection attempting to send keys to non-allowlisted hosts, and accidental commits/hardcoding. Does **not** defend against an agent deliberately inspecting `/proc`, process memory, config files, or sockets owned by the same user.
+- **Isolated: separate user (`valet` / `_valet`):** Adds OS-level isolation so the agent user cannot read the vault, daemon memory (`PR_SET_DUMPABLE=0` / `PT_DENY_ATTACH`, `RLIMIT_CORE=0`), config, or audit log; `valetd` verifies peer credentials (`SO_PEERCRED` / `getpeereid`) on the Unix socket. Does **not** defend against root-level host compromise.
+- **Isolated: container sidecar:** Adds network-layer isolation (`internal: true` Docker network) so the agent cannot make direct outbound connections or bypass the proxy. Does **not** defend against container escape or kernel vulnerabilities.
 
 > [!IMPORTANT]
 > In isolated mode, **OS file ownership and permissions** (vault, audit log, token, policy, and daemon config owned by `_valet` / `root`, unreadable/unwritable by the agent UID) are the real security boundary—not CLI checks or environment variables.
@@ -105,3 +113,9 @@ Every HTTP proxy request and `valet exec` invocation is recorded as append-only 
 - **MCP wrapper:** [examples/mcp_server.py](examples/mcp_server.py) exposes `http_request(alias, method, path, body)` and `run(alias, argv)` over stdio MCP.
   - Note: the MCP server runs as the **agent's OS user**. Likewise, `X-Broker-Token` protects the local proxy against other OS users on the machine and browser/CSRF requests, **not** against the agent itself when running as the same OS user.
 - **Recommended next step — short-lived token minting:** Where supported (e.g., GitHub App installation tokens, AWS STS `AssumeRole`, OIDC federation), mint short-lived, scope-limited tokens rather than holding long-lived static keys.
+
+## Future Work
+
+- **Remote / hosted broker:** Run `valetd` off the developer machine so long-lived secrets never exist locally.
+- **MicroVM sandboxes:** Run agents inside gVisor, Kata Containers, or Firecracker microVMs for stronger kernel-level isolation.
+- **Hardware-backed signing keys:** Store signing keys in TPM/HSM/Secure Enclave (useful where APIs accept cryptographic signatures such as AWS SigV4 or JWT assertions; most bearer API keys still require plaintext at injection time).
