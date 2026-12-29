@@ -58,6 +58,13 @@ valet exec github --policy examples/policy.yaml -- gh pr list
 > [!NOTE]
 > Allowed commands run with the invoking user's filesystem permissions and **can still write files** (for example, a command could write the injected environment variable to disk if its arguments permit it). Keep `exec.allowed_commands` tightly scoped to safe subcommands.
 
+### Strict Mode (`strict: true`)
+
+Setting `strict: true` in the policy or daemon config enforces proxy-only isolation:
+- **Disables `valet exec` entirely:** `exec` requires injecting the real credential into a child process's environment and running under the agent's user/filesystem, which breaks strict secret isolation.
+- **Requires isolated mode:** `valetd` refuses to start in `dev` mode or if any isolated file-permission self-checks fail.
+- **Alternatives to `exec` in strict mode:** use HTTP proxy mode with short-lived minted credentials (e.g. `minter: { type: github_app, app_id: ..., installation_id: ... }`), or run the CLI inside the dedicated broker container rather than the agent's environment.
+
 ## Policy Reference
 
 Policies are declarative YAML so teams can review them in a PR. Policy files contain **no secret values**. See [examples/policy.yaml](examples/policy.yaml).
