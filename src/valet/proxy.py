@@ -61,8 +61,6 @@ class ProxyConfig:
     max_redirects: int = 5
     strict: bool = True
     isolated: bool = False
-    exec_uid: int | None = None
-    exec_gid: int | None = None
     # Peer credential allowlist for Unix domain sockets
     allowed_uids: list[int] | None = None
     allowed_gids: list[int] | None = None
@@ -372,8 +370,6 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
                     session_id=config.session_id,
                     strict=config.strict or config.policy.strict,
                     isolated=config.isolated,
-                    exec_uid=config.exec_uid,
-                    exec_gid=config.exec_gid,
                 ),
             )
         except ExecError as exc:

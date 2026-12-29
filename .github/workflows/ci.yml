@@ -35,7 +35,7 @@ jobs:
           import xml.etree.ElementTree as ET
 
           tree = ET.parse("junit.xml")
-          allowed_skips = {"test_linux_real_separate_users_cannot_read_vault_or_policy"}
+          allowed_skips = {"test_linux_separate_user_file_and_socket_isolation"}
           if not sys.platform.startswith("linux"):
               allowed_skips.add("test_linux_prctl_dumpable_zero")
 
@@ -77,4 +77,109 @@ jobs:
           ]
           if skipped:
               raise SystemExit(f"Integration tests must not be skipped in CI: {skipped}")
+          PY
+
+  linux-user-isolation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Create separate OS users and run valetd + agent isolation test
+        run: |
+          sudo useradd --system --home-dir /var/lib/valet --shell /usr/sbin/nologin valet
+          sudo useradd --system --shell /usr/sbin/nologin valet-agent
+          sudo usermod -a -G valet-agent valet
+          AGENT_UID=$(id -u valet-agent)
+          AGENT_GID=$(id -g valet-agent)
+
+          sudo mkdir -p /etc/valet /var/lib/valet /run/valet
+          sudo chown valet:valet /var/lib/valet
+          sudo chmod 0700 /var/lib/valet
+          sudo chown valet:valet-agent /run/valet
+          sudo chmod 0750 /run/valet
+
+          printf "ci-vault-passphrase-123\n" | sudo tee /var/lib/valet/passphrase >/dev/null
+          sudo chown valet:valet /var/lib/valet/passphrase
+          sudo chmod 0400 /var/lib/valet/passphrase
+
+          sudo tee /etc/valet/policy.yaml >/dev/null <<'EOF'
+          version: 1
+          strict: false
+          aliases:
+            stripe:
+              allowed_hosts: ["api.stripe.com"]
+              inject:
+                type: header
+                name: Authorization
+                format: "Bearer {secret}"
+          EOF
+          sudo chown valet:valet /etc/valet/policy.yaml
+          sudo chmod 0600 /etc/valet/policy.yaml
+
+          sudo tee /etc/valet/daemon.yaml >/dev/null <<EOF
+          version: 1
+          mode: isolated
+          strict: false
+          socket_path: /run/valet/valet.sock
+          allowed_uids: [$AGENT_UID]
+          allowed_gids: [$AGENT_GID]
+          policy_path: /etc/valet/policy.yaml
+          token_file: /run/valet/session.token
+          audit_log: /var/lib/valet/audit.jsonl
+          EOF
+          sudo chown root:root /etc/valet/daemon.yaml
+          sudo chmod 0644 /etc/valet/daemon.yaml
+
+          # Seed vault as valet user
+          sudo -u valet XDG_DATA_HOME=/var/lib/valet python3 - <<'PY'
+          from pathlib import Path
+          from valet.vault import EncryptedFileBackend, Vault
+          v = Vault(
+              backend=EncryptedFileBackend(
+                  vault_path=Path("/var/lib/valet/vault.enc"),
+                  passphrase_provider=lambda _c: "ci-vault-passphrase-123",
+              )
+          )
+          v.store("stripe", "sk_test_FAKE_linux_ci_123456")
+          PY
+          sudo chmod 0600 /var/lib/valet/vault.enc
+
+          # Start valetd as valet user
+          sudo -u valet XDG_DATA_HOME=/var/lib/valet valetd --config /etc/valet/daemon.yaml &
+          VALETD_PID=$!
+          for _ in $(seq 1 50); do
+            [ -S /run/valet/valet.sock ] && [ -f /run/valet/session.token ] && break
+            sleep 0.1
+          done
+          sudo chown valet:valet-agent /run/valet/session.token
+          sudo chmod 0640 /run/valet/session.token
+
+          # Run isolation test as valet-agent user (must pass, 0 skipped)
+          sudo -u valet-agent \
+            VALET_LINUX_USER_ISOLATION_TEST=1 \
+            VALET_TEST_VAULT_PATH=/var/lib/valet/vault.enc \
+            VALET_TEST_POLICY_PATH=/etc/valet/policy.yaml \
+            VALET_TEST_PASSPHRASE_PATH=/var/lib/valet/passphrase \
+            VALET_TEST_AUDIT_PATH=/var/lib/valet/audit.jsonl \
+            VALET_TEST_TOKEN_PATH=/run/valet/session.token \
+            VALET_TEST_SOCKET_PATH=/run/valet/valet.sock \
+            pytest -v tests/test_exec_isolation_linux.py --junitxml=junit-linux-users.xml
+
+          sudo kill $VALETD_PID || true
+
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          tree = ET.parse("junit-linux-users.xml")
+          cases = tree.findall(".//testcase")
+          assert len(cases) >= 1, "expected at least 1 testcase"
+          skipped = [tc.attrib.get("name", "") for tc in cases if tc.find("skipped") is not None]
+          if skipped:
+              raise SystemExit(f"Linux user isolation test must not be skipped: {skipped}")
           PY

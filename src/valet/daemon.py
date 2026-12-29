@@ -170,8 +170,6 @@ def verify_isolated_file_permissions(
         return
 
     allowed_uids = list(dcfg.allowed_uids)
-    if dcfg.exec_uid is not None and dcfg.exec_uid not in allowed_uids:
-        allowed_uids.append(dcfg.exec_uid)
     resolved_vault = vault_path or (default_data_dir() / "vault.enc")
     resolved_audit = (
         Path(dcfg.audit_log) if dcfg.audit_log else (default_data_dir() / "audit.jsonl")
@@ -184,7 +182,10 @@ def verify_isolated_file_permissions(
     _check_secret_file_perms("vault", resolved_vault, allowed_uids)
     _check_secret_file_perms("audit", resolved_audit, allowed_uids)
     _check_secret_file_perms(
-        "token", resolved_token, allowed_uids, allow_container_token_read=dcfg.container_mode
+        "token",
+        resolved_token,
+        allowed_uids,
+        allow_container_token_read=(dcfg.container_mode or bool(dcfg.allowed_gids)),
     )
     _check_config_file_perms("policy", resolved_policy, allowed_uids)
     if daemon_config_path is not None:
@@ -271,8 +272,6 @@ def create_agent_app(
     allowed_host_headers: frozenset[str] = frozenset({"localhost", "127.0.0.1"}),
     strict: bool = True,
     isolated: bool = False,
-    exec_uid: int | None = None,
-    exec_gid: int | None = None,
     upstream_scheme: str = "https",
     upstream_port: int | None = None,
     upstream_transport: httpx.AsyncBaseTransport | None = None,
@@ -292,8 +291,6 @@ def create_agent_app(
             allowed_host_headers=allowed_host_headers,
             strict=strict,
             isolated=isolated,
-            exec_uid=exec_uid,
-            exec_gid=exec_gid,
             upstream_scheme=upstream_scheme,
             upstream_port=upstream_port,
             upstream_transport=upstream_transport,
@@ -347,8 +344,6 @@ def build_daemon_agent_app(
         allowed_host_headers=allowed_host_headers,
         strict=dcfg.strict or policy.strict,
         isolated=(dcfg.mode == "isolated"),
-        exec_uid=dcfg.exec_uid,
-        exec_gid=dcfg.exec_gid,
         upstream_scheme=upstream_scheme,
         upstream_port=upstream_port,
         upstream_transport=upstream_transport,
@@ -439,7 +434,7 @@ def run_daemon(
             raise typer.Exit(code=1) from exc
     logger = AuditLogger(log_path=Path(dcfg.audit_log) if dcfg.audit_log else None)
     token = generate_session_token()
-    token_mode = 0o644 if dcfg.container_mode else 0o600
+    token_mode = 0o644 if dcfg.container_mode else (0o640 if dcfg.allowed_gids else 0o600)
     token_path = write_session_token(
         token,
         path=Path(dcfg.token_file) if dcfg.token_file else None,
