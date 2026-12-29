@@ -475,3 +475,65 @@ async def test_client_does_not_import_vault_and_handles_unreachable_daemon(
     )
     with pytest.raises(ValetClientError, match="unreachable"):
         await client.request("GET", "stripe", "/v1/charges")
+
+
+def test_write_session_token_preserves_setgid_and_accepts_gid(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    import os
+    import stat
+
+    import pytest
+
+    from valet.auth import set_unix_socket_permissions, write_session_token
+
+    run_dir = tmp_path / "run_valet"
+    run_dir.mkdir(mode=0o750)
+    os.chmod(run_dir, 0o2750)
+    real_setgid_supported = bool(os.stat(run_dir).st_mode & stat.S_ISGID)
+
+    tok_path = write_session_token(
+        "tok_test_12345",
+        path=run_dir / "session.token",
+        mode=0o640,
+        gid=os.getgid(),
+    )
+    assert stat.S_IMODE(os.stat(tok_path).st_mode) == 0o640
+    if real_setgid_supported:
+        assert stat.S_IMODE(os.stat(run_dir).st_mode) == 0o2750
+        write_session_token(
+            "tok_test_67890",
+            path=run_dir / "session.token",
+            mode=0o640,
+            gid=os.getgid(),
+        )
+        assert stat.S_IMODE(os.stat(run_dir).st_mode) == 0o2750
+
+    # Also verify via monkeypatch (for environments where S_ISGID is stripped, e.g. macOS sandbox)
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    chmod_calls: list[tuple[Path, int]] = []
+    real_stat = os.stat
+    real_chmod = os.chmod
+
+    def _fake_stat(p: object, *args: object, **kwargs: object) -> os.stat_result:
+        st = real_stat(p, *args, **kwargs)  # type: ignore[arg-type]
+        if Path(str(p)) == run_dir:
+            vals = list(st)
+            vals[0] = st.st_mode | stat.S_ISGID
+            return os.stat_result(vals)
+        return st
+
+    def _fake_chmod(p: object, mode: int, *args: object, **kwargs: object) -> None:
+        chmod_calls.append((Path(str(p)), mode))
+        real_chmod(p, mode, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "stat", _fake_stat)
+    monkeypatch.setattr(os, "chmod", _fake_chmod)
+    write_session_token("tok_test_67890", path=run_dir / "session.token", mode=0o640)
+    assert (run_dir, 0o2750) in chmod_calls
+
+    sock_path = run_dir / "valet.sock"
+    sock_path.touch()
+    set_unix_socket_permissions(sock_path, 0o660, gid=os.getgid())
+    assert stat.S_IMODE(os.stat(sock_path).st_mode) == 0o660
+    assert os.stat(sock_path).st_gid == os.getgid()

@@ -38,6 +38,7 @@ def test_systemd_service_and_socket_units_hardening() -> None:
     assert sock["SocketUser"] == "valet"
     assert sock["SocketGroup"] == "valet-agent"
     assert sock["SocketMode"] == "0660"
+    assert sock["DirectoryMode"] == "2750"
     assert sock["ListenStream"].endswith("valet.sock")
 
 
@@ -67,6 +68,11 @@ def test_install_script_dry_run_and_docs() -> None:
     )
     assert "valet" in res.stdout
     assert "0700" in res.stdout
+    assert "2750" in res.stdout
+
+    install_text = install_sh.read_text(encoding="utf-8")
+    assert "valet-agent" in install_text
+    assert "02750" in install_text
 
     doc_text = install_md.read_text(encoding="utf-8")
     assert "kernel.yama.ptrace_scope" in doc_text

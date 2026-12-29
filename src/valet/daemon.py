@@ -435,10 +435,12 @@ def run_daemon(
     logger = AuditLogger(log_path=Path(dcfg.audit_log) if dcfg.audit_log else None)
     token = generate_session_token()
     token_mode = 0o644 if dcfg.container_mode else (0o640 if dcfg.allowed_gids else 0o600)
+    agent_gid = dcfg.allowed_gids[0] if dcfg.allowed_gids else None
     token_path = write_session_token(
         token,
         path=Path(dcfg.token_file) if dcfg.token_file else None,
         mode=token_mode,
+        gid=agent_gid,
     )
 
     try:
@@ -477,7 +479,7 @@ def run_daemon(
 
         async def _startup_with_perms(sockets: list[object] | None = None) -> None:
             await orig_startup(sockets=sockets)  # type: ignore[arg-type]
-            set_unix_socket_permissions(sock_path, 0o660)
+            set_unix_socket_permissions(sock_path, 0o660, gid=agent_gid)
             asyncio.create_task(_periodic_perm_watch(server))
 
         server.startup = _startup_with_perms  # type: ignore[method-assign]

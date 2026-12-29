@@ -34,20 +34,26 @@ def generate_session_token() -> str:
 
 
 def write_session_token(
-    token: str, path: Path | None = None, *, mode: int = 0o600
+    token: str, path: Path | None = None, *, mode: int = 0o600, gid: int | None = None
 ) -> Path:
     """Write *token* to a restricted file (default 0600) and return its path."""
     token_path = path or (default_data_dir() / "session.token")
     token_path.parent.mkdir(parents=True, exist_ok=True)
     dir_mode = 0o755 if (mode & stat.S_IROTH) else (0o750 if (mode & stat.S_IRGRP) else 0o700)
     try:
-        os.chmod(token_path.parent, dir_mode)
+        parent_mode = os.stat(token_path.parent).st_mode
+        os.chmod(token_path.parent, dir_mode | (parent_mode & stat.S_ISGID))
     except OSError:
         pass
 
     fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(token + "\n")
+    if gid is not None:
+        try:
+            os.chown(token_path, -1, gid)
+        except OSError:
+            pass
     try:
         os.chmod(token_path, mode)
     except OSError:
@@ -62,9 +68,16 @@ def verify_session_token(provided: str | None, expected: str) -> bool:
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
-def set_unix_socket_permissions(socket_path: Path, mode: int = 0o660) -> None:
+def set_unix_socket_permissions(
+    socket_path: Path, mode: int = 0o660, *, gid: int | None = None
+) -> None:
     """Restrict Unix domain socket permissions (default 0660 for group access)."""
     if socket_path.exists():
+        if gid is not None:
+            try:
+                os.chown(socket_path, -1, gid)
+            except OSError:
+                pass
         os.chmod(socket_path, mode)
 
 

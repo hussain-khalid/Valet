@@ -38,8 +38,13 @@ fi
 run_cmd mkdir -p /etc/valet /var/lib/valet /run/valet
 run_cmd chown "root:$SERVICE_GROUP" /etc/valet
 run_cmd chmod 0755 /etc/valet
-run_cmd chown "$SERVICE_USER:$SERVICE_GROUP" /var/lib/valet /run/valet
+run_cmd chown "$SERVICE_USER:$SERVICE_GROUP" /var/lib/valet
+if [ "$OS" = "Linux" ]; then
+  run_cmd chown "$SERVICE_USER:valet-agent" /run/valet
+else
+  run_cmd chown "$SERVICE_USER:$SERVICE_GROUP" /run/valet
+fi
 run_cmd chmod 0700 /var/lib/valet
-run_cmd chmod 0750 /run/valet
+run_cmd chmod 02750 /run/valet
 
 echo "Valet host directories prepared for $SERVICE_USER."
