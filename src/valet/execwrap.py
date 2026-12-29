@@ -39,6 +39,9 @@ class ExecConfig:
     max_output_bytes: int = 1024 * 1024
     trusted_path: str = _DEFAULT_SANDBOX_PATH
     strict: bool = True
+    isolated: bool = False
+    exec_uid: int | None = None
+    exec_gid: int | None = None
 
 
 @dataclass(slots=True)
@@ -190,6 +193,21 @@ def run_exec(alias: str, argv: list[str], config: ExecConfig) -> ExecResult:
             "exec is disabled in strict mode; use proxy mode or short-lived tokens"
         )
 
+    if config.isolated:
+        if config.exec_uid is None:
+            _audit(None, "denied", "exec_uid_required")
+            raise ExecError(
+                "exec in isolated mode requires a separate unprivileged exec_uid"
+            )
+        if config.exec_uid == 0:
+            _audit(None, "denied", "exec_uid_root_forbidden")
+            raise ExecError("exec_uid must not be root (0)")
+        if config.exec_uid == os.getuid():
+            _audit(None, "denied", "exec_uid_matches_daemon")
+            raise ExecError(
+                "exec_uid must differ from the valetd daemon UID in isolated mode"
+            )
+
     if not argv or any(not arg for arg in argv):
         _audit(None, "denied", "empty_command")
         raise ExecError("command must not be empty")
@@ -243,14 +261,27 @@ def run_exec(alias: str, argv: list[str], config: ExecConfig) -> ExecResult:
 
     child_env = _build_sanitized_env(config.trusted_path, exec_policy.env_name, secret)
 
-    proc = subprocess.Popen(
-        resolved_argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=child_env,
-        shell=False,
-        start_new_session=True,
-    )
+    popen_kwargs: dict[str, object] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": child_env,
+        "shell": False,
+        "start_new_session": True,
+    }
+    if config.exec_uid is not None:
+        popen_kwargs["user"] = config.exec_uid
+        popen_kwargs["group"] = (
+            config.exec_gid if config.exec_gid is not None else config.exec_uid
+        )
+        popen_kwargs["extra_groups"] = []
+
+    try:
+        proc = subprocess.Popen(resolved_argv, **popen_kwargs)  # type: ignore[call-overload]
+    except (PermissionError, OSError) as exc:
+        _audit(None, "denied", "exec_drop_uid_failed")
+        raise ExecError(
+            f"failed to drop privileges for exec (uid={config.exec_uid}): {exc}"
+        ) from exc
 
     stdout_parts: list[str] = []
     stderr_parts: list[str] = []

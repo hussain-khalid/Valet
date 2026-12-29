@@ -305,6 +305,8 @@ class DaemonConfig(BaseModel):
     admin_socket_path: str | None = None
     allowed_uids: list[int] = Field(default_factory=list)
     allowed_gids: list[int] = Field(default_factory=list)
+    exec_uid: int | None = None
+    exec_gid: int | None = None
     policy_path: str = "policy.yaml"
     token_file: str | None = None
     audit_log: str | None = None

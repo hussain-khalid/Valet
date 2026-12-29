@@ -256,3 +256,89 @@ def test_agent_user_cannot_read_vault_or_policy_files(tmp_path: Path) -> None:
     assert stat.S_IMODE(os.stat(vault_file).st_mode) == 0o600
     assert stat.S_IMODE(os.stat(policy_file).st_mode) == 0o600
     assert stat.S_IMODE(os.stat(valet_dir).st_mode) == 0o700
+
+
+def test_isolated_exec_refuses_without_separate_exec_uid_and_fails_closed_on_drop(
+    tmp_path: Path,
+) -> None:
+    import uvicorn
+
+    token = generate_session_token()
+    my_uid = os.getuid()
+    policy = PolicyConfig.model_validate(
+        {
+            "version": 1,
+            "strict": False,
+            "aliases": {
+                "stripe": {
+                    "allowed_hosts": ["api.stripe.com"],
+                    "inject": {
+                        "type": "header",
+                        "name": "Authorization",
+                        "format": "Bearer {secret}",
+                    },
+                    "exec": {
+                        "env_name": "STRIPE_API_KEY",
+                        "allowed_commands": [[sys.executable, "-c"]],
+                    },
+                }
+            },
+        }
+    )
+
+    # 1. Isolated mode with no exec_uid -> refused (403)
+    app_no_uid = create_agent_app(
+        policy=policy,
+        vault=_make_vault(tmp_path),
+        session_token=token,
+        allowed_uids=[my_uid],
+        strict=False,
+        isolated=True,
+        exec_uid=None,
+    )
+    # 2. Isolated mode with exec_uid == daemon uid -> refused (403)
+    app_same_uid = create_agent_app(
+        policy=policy,
+        vault=_make_vault(tmp_path),
+        session_token=token,
+        allowed_uids=[my_uid],
+        strict=False,
+        isolated=True,
+        exec_uid=my_uid,
+    )
+    # 3. Isolated mode with different exec_uid when unprivileged -> drop fails closed (403)
+    app_drop_fail = create_agent_app(
+        policy=policy,
+        vault=_make_vault(tmp_path),
+        session_token=token,
+        allowed_uids=[my_uid],
+        strict=False,
+        isolated=True,
+        exec_uid=65534,
+        exec_gid=65534,
+    )
+
+    for idx, app in enumerate((app_no_uid, app_same_uid, app_drop_fail)):
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix=f"valet_iso_{idx}_") as sock_dir:
+            os.chmod(sock_dir, 0o700)
+            sock_path = Path(sock_dir) / "valet.sock"
+            server = uvicorn.Server(create_unix_uvicorn_config(app, sock_path, log_level="error"))
+            server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+            t = threading.Thread(target=server.run, daemon=True)
+            t.start()
+            deadline = time.monotonic() + 5.0
+            while not server.started and t.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert server.started
+            try:
+                res = tool_run(
+                    "stripe",
+                    [sys.executable, "-c", "print('should not run')"],
+                    socket_path=sock_path,
+                    session_token=token,
+                )
+                assert res["exit_code"] == 1
+                assert "error" in res
+            finally:
+                server.should_exit = True
+                t.join(timeout=3.0)

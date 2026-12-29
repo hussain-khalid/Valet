@@ -170,6 +170,8 @@ def verify_isolated_file_permissions(
         return
 
     allowed_uids = list(dcfg.allowed_uids)
+    if dcfg.exec_uid is not None and dcfg.exec_uid not in allowed_uids:
+        allowed_uids.append(dcfg.exec_uid)
     resolved_vault = vault_path or (default_data_dir() / "vault.enc")
     resolved_audit = (
         Path(dcfg.audit_log) if dcfg.audit_log else (default_data_dir() / "audit.jsonl")
@@ -268,6 +270,9 @@ def create_agent_app(
     peer_cred_resolver: Callable[[Mapping[str, Any]], PeerCredentials | None] | None = None,
     allowed_host_headers: frozenset[str] = frozenset({"localhost", "127.0.0.1"}),
     strict: bool = True,
+    isolated: bool = False,
+    exec_uid: int | None = None,
+    exec_gid: int | None = None,
     upstream_scheme: str = "https",
     upstream_port: int | None = None,
     upstream_transport: httpx.AsyncBaseTransport | None = None,
@@ -286,6 +291,9 @@ def create_agent_app(
             peer_cred_resolver=peer_cred_resolver,
             allowed_host_headers=allowed_host_headers,
             strict=strict,
+            isolated=isolated,
+            exec_uid=exec_uid,
+            exec_gid=exec_gid,
             upstream_scheme=upstream_scheme,
             upstream_port=upstream_port,
             upstream_transport=upstream_transport,
@@ -338,6 +346,9 @@ def build_daemon_agent_app(
         peer_cred_resolver=peer_cred_resolver,
         allowed_host_headers=allowed_host_headers,
         strict=dcfg.strict or policy.strict,
+        isolated=(dcfg.mode == "isolated"),
+        exec_uid=dcfg.exec_uid,
+        exec_gid=dcfg.exec_gid,
         upstream_scheme=upstream_scheme,
         upstream_port=upstream_port,
         upstream_transport=upstream_transport,

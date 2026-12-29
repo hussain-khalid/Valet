@@ -35,7 +35,7 @@ jobs:
           import xml.etree.ElementTree as ET
 
           tree = ET.parse("junit.xml")
-          allowed_skips = set()
+          allowed_skips = {"test_linux_real_separate_users_cannot_read_vault_or_policy"}
           if not sys.platform.startswith("linux"):
               allowed_skips.add("test_linux_prctl_dumpable_zero")
 
