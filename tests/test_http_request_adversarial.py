@@ -392,3 +392,65 @@ def test_mcp_http_request_rejects_ambiguous_paths_and_absolute_urls(
         finally:
             srv.should_exit = True
             t.join(timeout=3.0)
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_upstream_target"),
+    [
+        ("/v1/charges", "/v1/charges"),
+        ("/v1/users/", "/v1/users/"),
+        ("/v1/items/item_123", "/v1/items/item_123"),
+        ("/v1/users?email=user@example.com", "/v1/users?email=user@example.com"),
+        (
+            "/v1/callback?next=https://app.example.com/done",
+            "/v1/callback?next=https://app.example.com/done",
+        ),
+        (
+            "/v1/search?path=a%2Fb&tag=foo%40bar",
+            "/v1/search?path=a%2Fb&tag=foo%40bar",
+        ),
+    ],
+)
+def test_valid_requests_and_query_strings_preserve_exact_upstream_target(
+    tmp_path: Path, path: str, expected_upstream_target: str
+) -> None:
+    seen: list[tuple[str, str, dict[str, str]]] = []
+
+    async def ok(_req: Request) -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    upstream = Starlette(routes=[Route("/{rest:path}", ok, methods=["GET"])])
+    token = generate_session_token()
+    app = create_agent_app(
+        policy=_make_policy(),
+        vault=_make_vault(tmp_path),
+        session_token=token,
+        allowed_uids=[os.getuid()],
+        isolated=True,
+        upstream_scheme="https",
+        upstream_transport=_make_https_mock_transport(upstream, seen),
+    )
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="valet_ok_") as sock_dir:
+        os.chmod(sock_dir, 0o700)
+        sock_path = Path(sock_dir) / "valet.sock"
+        srv, t = _start_unix_daemon(app, sock_path)
+        try:
+            # 1. Via MCP tool_http_request
+            seen.clear()
+            res = tool_http_request(
+                "stripe", "GET", path, socket_path=sock_path, session_token=token
+            )
+            assert res["status"] == 200, f"expected 200 for {path!r}, got {res}"
+            assert len(seen) == 1
+            assert seen[0][0] == f"https://api.stripe.com{expected_upstream_target}"
+
+            # 2. Via raw Unix socket directly
+            seen.clear()
+            raw_status = _send_raw_unix_http(sock_path, f"/stripe{path}", token)
+            assert raw_status == 200, f"expected 200 on raw socket for {path!r}, got {raw_status}"
+            assert len(seen) == 1
+            assert seen[0][0] == f"https://api.stripe.com{expected_upstream_target}"
+        finally:
+            srv.should_exit = True
+            t.join(timeout=3.0)

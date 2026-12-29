@@ -9,6 +9,17 @@ Valet is currently in `0.1.x` development. Security fixes are applied to the lat
 - **`valetd` never runs as root and never requires `CAP_SETUID`:** It runs as a dedicated unprivileged service user (`valet` / `_valet`) with no setuid binaries and no privilege-dropping.
 - **Isolated mode is proxy-only:** `exec` is unconditionally disabled in isolated mode (`valetd` refuses `POST /_valet/exec/{alias}` regardless of `strict` settings) so secrets never enter a child process environment.
 
+## Rejected HTTP Request Path Patterns
+
+`valetd` rejects ambiguous or traversal-style request targets with `400 Bad Request` before policy evaluation (note: these rules apply to the URL **path**, not the query string, so query parameters may contain URLs, `@`, or `%2F`):
+- Request targets that do not start with `/` (e.g., `http://evil.com/...`, `https://evil.com/...`)
+- Dot segments (`.`, `..`) and encoded dot segments (`%2e`, `%2E`, `.%2e`, etc.)
+- Double slashes (`//`) anywhere in the path
+- Scheme markers (`://`) in the path
+- Encoded slashes (`%2f`, `%2F`) and double-encoded percent signs (`%25`, e.g., `%252e`)
+- Backslashes (`\`, `%5c`, `%5C`)
+- `@` and `%40` in the path
+
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability in Valet, please report it responsibly **without** opening a public GitHub issue:

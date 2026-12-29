@@ -60,13 +60,13 @@ def _validate_mcp_path(path: str) -> str | None:
     """Validate *path* before sending to valetd (for a clear error; valetd enforces too)."""
     if not path or any(ch.isspace() for ch in path):
         return None
-    if "://" in path or path.startswith("//") or "//" in path:
-        return None
-    lower = path.lower()
-    if "\\" in path or "%5c" in lower or "%2f" in lower or "%25" in lower:
-        return None
     path_only = path.split("?", 1)[0]
-    if "@" in path_only or "%40" in path_only.lower():
+    if "://" in path_only or path_only.startswith("//") or "//" in path_only:
+        return None
+    lower = path_only.lower()
+    if "\\" in path_only or "%5c" in lower or "%2f" in lower or "%25" in lower:
+        return None
+    if "@" in path_only or "%40" in lower:
         return None
     for seg in path_only.split("/"):
         if seg in {".", ".."} or "%2e" in seg.lower():
