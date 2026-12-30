@@ -1,0 +1,9 @@
+version: 1
+strict: true
+aliases:
+  demo:
+    allowed_hosts: ["upstream"]
+    inject:
+      type: header
+      name: Authorization
+      format: "Bearer {secret}"
