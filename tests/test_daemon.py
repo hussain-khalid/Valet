@@ -428,6 +428,150 @@ def test_valetd_refuses_to_start_without_valid_daemon_config(tmp_path: Path) -> 
     assert "daemon config" in res.output.lower() or "failed" in res.output.lower()
 
 
+def _setup_legacy_vault_and_daemon_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_secret: str
+) -> tuple[Path, Path, str]:
+    import os
+
+    passphrase = "test-vault-passphrase"
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+    vault_path = xdg / "valet" / "vault.enc"
+
+    backend = EncryptedFileBackend(
+        vault_path=vault_path,
+        passphrase_provider=lambda _confirm: passphrase,
+    )
+    backend._write_secrets({"stripe": legacy_secret}, os.urandom(16), 1)
+
+    pass_file = tmp_path / "vault_passphrase"
+    pass_file.write_text(f"{passphrase}\n", encoding="utf-8")
+    os.chmod(pass_file, 0o400)
+
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        """version: 1
+strict: false
+aliases:
+  stripe:
+    allowed_hosts:
+      - api.stripe.com
+    inject:
+      type: header
+      name: Authorization
+      format: "Bearer {secret}"
+""",
+        encoding="utf-8",
+    )
+
+    daemon_cfg = tmp_path / "daemon.yaml"
+    daemon_cfg.write_text(
+        f"""version: 1
+mode: dev
+container_mode: true
+strict: false
+policy_path: "{policy_path}"
+token_file: "{tmp_path / "session.token"}"
+audit_log: "{tmp_path / "audit.jsonl"}"
+vault_passphrase_file: "{pass_file}"
+""",
+        encoding="utf-8",
+    )
+    return vault_path, daemon_cfg, passphrase
+
+
+def _invoke_valetd(
+    daemon_cfg: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[object, bool]:
+    from typer.testing import CliRunner
+
+    from valet import daemon as daemon_module
+
+    started: list[bool] = []
+
+    def fake_server_run(self: object, *args: object, **kwargs: object) -> None:
+        started.append(True)
+
+    monkeypatch.setattr(daemon_module.uvicorn.Server, "run", fake_server_run)
+    res = CliRunner().invoke(daemon_module.daemon_app, ["--config", str(daemon_cfg)])
+    return res, bool(started)
+
+
+def _cli_vault_for(vault_path: Path, passphrase: str) -> Vault:
+    return Vault(
+        backend=EncryptedFileBackend(
+            vault_path=vault_path,
+            passphrase_provider=lambda _confirm: passphrase,
+        )
+    )
+
+
+def test_valetd_refuses_legacy_secret_until_admin_replaces_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from valet import cli
+
+    old_secret = "old!"
+    assert len(old_secret.encode("utf-8")) == 4
+    vault_path, daemon_cfg, passphrase = _setup_legacy_vault_and_daemon_config(
+        tmp_path, monkeypatch, old_secret
+    )
+
+    refused, started = _invoke_valetd(daemon_cfg, monkeypatch)
+    assert refused.exit_code != 0  # type: ignore[attr-defined]
+    assert not started
+    assert old_secret not in refused.output  # type: ignore[attr-defined]
+    assert "8 bytes" in refused.output  # type: ignore[attr-defined]
+
+    replacement = "replacement-secret-123"
+    monkeypatch.setattr(cli, "_get_vault", lambda: _cli_vault_for(vault_path, passphrase))
+    monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: replacement)
+    add_res = CliRunner().invoke(cli.app, ["admin", "add", "stripe"])
+    assert add_res.exit_code == 0
+    assert old_secret not in add_res.output
+    assert replacement not in add_res.output
+    assert _cli_vault_for(vault_path, passphrase).retrieve("stripe") == replacement
+
+    started_res, started_after = _invoke_valetd(daemon_cfg, monkeypatch)
+    assert started_res.exit_code == 0  # type: ignore[attr-defined]
+    assert started_after
+    assert old_secret not in started_res.output  # type: ignore[attr-defined]
+
+
+def test_valetd_refuses_legacy_secret_until_admin_removes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from valet import cli
+
+    old_secret = "old!"
+    assert len(old_secret.encode("utf-8")) == 4
+    vault_path, daemon_cfg, passphrase = _setup_legacy_vault_and_daemon_config(
+        tmp_path, monkeypatch, old_secret
+    )
+
+    refused, started = _invoke_valetd(daemon_cfg, monkeypatch)
+    assert refused.exit_code != 0  # type: ignore[attr-defined]
+    assert not started
+    assert old_secret not in refused.output  # type: ignore[attr-defined]
+    assert "8 bytes" in refused.output  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(cli, "_get_vault", lambda: _cli_vault_for(vault_path, passphrase))
+    remove_res = CliRunner().invoke(cli.app, ["admin", "remove", "stripe"])
+    assert remove_res.exit_code == 0
+    assert old_secret not in remove_res.output
+    assert _cli_vault_for(vault_path, passphrase).list_aliases() == []
+
+    started_res, started_after = _invoke_valetd(daemon_cfg, monkeypatch)
+    assert started_res.exit_code == 0  # type: ignore[attr-defined]
+    assert started_after
+    assert old_secret not in started_res.output  # type: ignore[attr-defined]
+
+
 def test_agent_routes_have_no_admin_routes_and_admin_socket_0600(tmp_path: Path) -> None:
     import os
     import stat
