@@ -70,7 +70,10 @@ def test_exec_refused_and_audited_in_strict_mode(tmp_path: Path) -> None:
     assert entries[0]["reason"] == "strict_mode_exec_disabled"
 
 
-def test_strict_mode_refuses_dev_mode_and_bad_isolation_perms(tmp_path: Path) -> None:
+def test_strict_mode_refuses_dev_mode_and_bad_isolation_perms(
+    private_tmp_path: Path,
+) -> None:
+    tmp_path = private_tmp_path
     policy = PolicyConfig.model_validate({"version": 1, "strict": True, "aliases": {}})
     dev_cfg = DaemonConfig(mode="dev", strict=True, policy_path=str(tmp_path / "policy.yaml"))
     with pytest.raises(DaemonError, match="isolated"):

@@ -148,10 +148,15 @@ def test_container_sidecar_live_isolation_and_e2e_scrubbing(tmp_path: Path) -> N
         # 1. Run verify_isolation.sh
         verify = subprocess.run(
             [str(_DEPLOY_DIR / "verify_isolation.sh")],
-            check=True,
+            check=False,
             capture_output=True,
             text=True,
             timeout=60,
+        )
+        assert verify.returncode == 0, (
+            f"verify_isolation.sh failed with exit {verify.returncode}\n"
+            f"stdout:\n{verify.stdout}\n"
+            f"stderr:\n{verify.stderr}"
         )
         assert "PASS:" in verify.stdout
 

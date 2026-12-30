@@ -222,8 +222,9 @@ def test_mcp_talks_to_valetd_over_real_unix_socket(tmp_path: Path) -> None:
             t.join(timeout=3.0)
 
 
-def test_agent_user_cannot_read_vault_or_policy_files(tmp_path: Path) -> None:
+def test_agent_user_cannot_read_vault_or_policy_files(private_tmp_path: Path) -> None:
     """Verify isolated mode enforces vault/policy permissions excluding the agent UID."""
+    tmp_path = private_tmp_path
     valet_dir = tmp_path / "valet_state"
     valet_dir.mkdir(mode=0o700)
     os.chmod(valet_dir, 0o700)
