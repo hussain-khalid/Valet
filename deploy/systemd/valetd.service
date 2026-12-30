@@ -11,6 +11,7 @@ Group=valet
 ExecStart=/usr/local/bin/valetd --config /etc/valet/daemon.yaml
 Restart=on-failure
 RestartSec=3
+LimitMEMLOCK=infinity
 
 NoNewPrivileges=yes
 ProtectSystem=strict

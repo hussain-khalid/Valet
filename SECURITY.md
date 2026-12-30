@@ -8,6 +8,7 @@ Valet is currently in `0.1.x` development. Security fixes are applied to the lat
 
 - **`valetd` never runs as root and never requires `CAP_SETUID`:** It runs as a dedicated unprivileged service user (`valet` / `_valet`) with no setuid binaries and no privilege-dropping.
 - **Isolated mode is proxy-only:** `exec` is unconditionally disabled in isolated mode (`valetd` refuses `POST /_valet/exec/{alias}` regardless of `strict` settings) so secrets never enter a child process environment.
+- **Memory locking:** `valetd` calls `mlockall(MCL_CURRENT | MCL_FUTURE)` to keep secret pages resident in RAM. The systemd unit sets `LimitMEMLOCK=infinity` as an ordinary unprivileged user with no added capabilities. Outside systemd, ensure the process memlock limit is sufficient; otherwise `valetd` logs a warning and secret pages may be swappable.
 
 ## Secret Minimum Length
 

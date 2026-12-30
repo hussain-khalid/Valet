@@ -27,6 +27,10 @@ def test_systemd_service_and_socket_units_hardening() -> None:
 
     svc = svc_cfg["Service"]
     assert svc["User"] == "valet"
+    assert svc["Group"] == "valet"
+    assert svc["LimitMEMLOCK"] == "infinity"
+    assert "AmbientCapabilities" not in svc
+    assert "CapabilityBoundingSet" not in svc
     assert svc["NoNewPrivileges"] == "yes"
     assert svc["ProtectSystem"] == "strict"
     assert svc["ProtectHome"] == "yes"
