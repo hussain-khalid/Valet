@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -97,9 +98,24 @@ def test_container_daemon_and_policy_configs_valid() -> None:
 def _require_docker() -> None:
     if shutil.which("docker") is None:
         pytest.skip("docker binary not available")
-    probe = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=5)
-    if probe.returncode != 0:
-        pytest.skip("docker daemon is not running")
+    # The Docker daemon may still be starting (e.g. fresh CI runner boot):
+    # probe with retries before deciding it is unavailable.
+    deadline = time.monotonic() + 90.0
+    last_error: str = "unknown"
+    while True:
+        try:
+            probe = subprocess.run(
+                ["docker", "info"], capture_output=True, text=True, timeout=15
+            )
+        except subprocess.TimeoutExpired as exc:
+            last_error = f"docker info timed out: {exc}"
+        else:
+            if probe.returncode == 0:
+                return
+            last_error = probe.stderr.strip() or f"exit {probe.returncode}"
+        if time.monotonic() >= deadline:
+            pytest.skip(f"docker daemon is not running: {last_error}")
+        time.sleep(2.0)
 
 
 def _ensure_secret_owned_by_valet(path: Path) -> None:
