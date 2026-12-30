@@ -3,9 +3,51 @@
 from __future__ import annotations
 
 import base64
+import re
 import urllib.parse
 
+import pytest
+
+from valet import scrubber as scrubber_module
 from valet.scrubber import StreamScrubber, scrub
+
+_ALIGNED_SECRETS = ("abcdefgh", "aaaaaaaa", "test1234")
+_ALIGNED_ALPHABETS = (
+    ("std", base64.b64encode),
+    ("url", base64.urlsafe_b64encode),
+)
+
+
+def _decoded_candidates(output: str) -> list[bytes]:
+    """Decode every base64-like run in *output* at every character alignment."""
+    decoded: list[bytes] = []
+    for run in re.findall(r"[A-Za-z0-9+/=_-]{4,}", output):
+        for start in range(4):
+            piece = run[start:]
+            piece = piece[: len(piece) - (len(piece) % 4)]
+            if len(piece) < 4:
+                continue
+            for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+                try:
+                    decoded.append(decoder(piece))
+                except Exception:
+                    pass
+    return decoded
+
+
+def _assert_no_secret_piece(output: str, secret: str) -> None:
+    """Assert no 4+ character piece of *secret* appears in any decoded alignment."""
+    secret_bytes = secret.encode("utf-8")
+    pieces = [secret_bytes[i : i + 4] for i in range(len(secret_bytes) - 3)]
+    assert pieces
+    for raw in _decoded_candidates(output):
+        for piece in pieces:
+            assert piece not in raw, f"leaked {piece!r} via decoding output {output!r}"
+
+
+@pytest.fixture
+def entropy_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scrubber_module, "_is_high_entropy_token", lambda _token: False)
 
 
 def test_primary_exact_and_alias_redaction() -> None:
@@ -110,3 +152,56 @@ def test_stream_scrubber_encoded_variant_split_across_three_chunks() -> None:
     p3 = f"{b64[16:]} end"
     out = ss.feed(p1) + ss.feed(p2) + ss.feed(p3) + ss.flush()
     assert out == "data: [REDACTED:api] end"
+
+
+@pytest.mark.parametrize("secret", _ALIGNED_SECRETS)
+@pytest.mark.parametrize("offset", (0, 1, 2))
+@pytest.mark.parametrize("alphabet,encoder", _ALIGNED_ALPHABETS)
+def test_base64_any_alignment_redacted_without_entropy_detector(
+    entropy_disabled: None,
+    secret: str,
+    offset: int,
+    alphabet: str,
+    encoder: object,
+) -> None:
+    prefix = b"pre" + (b"x" * offset)
+    payload = prefix + secret.encode("utf-8") + b"tail"
+    encoded = encoder(payload).decode("ascii")  # type: ignore[operator]
+    out = scrub(f"before {encoded} after", {"k": secret})
+    assert "[REDACTED:k]" in out
+    _assert_no_secret_piece(out, secret)
+
+
+def test_base64_alignment_trims_neighbouring_secret_bits(entropy_disabled: None) -> None:
+    secret = "abcdefgh"
+    encoded = base64.b64encode(b"prexx" + secret.encode() + b"tail").decode("ascii")
+    out = scrub(f"before {encoded} after", {"k": secret})
+    assert out == f"before {encoded[:6]}[REDACTED:k]{encoded[18:]} after"
+
+
+@pytest.mark.parametrize("secret", ("abcdefgh", "aaaaaaaa"))
+@pytest.mark.parametrize("offset", (0, 1, 2))
+@pytest.mark.parametrize("alphabet,encoder", _ALIGNED_ALPHABETS)
+def test_stream_base64_any_alignment_redacted_without_entropy_detector(
+    entropy_disabled: None,
+    secret: str,
+    offset: int,
+    alphabet: str,
+    encoder: object,
+) -> None:
+    prefix = b"pre" + (b"x" * offset)
+    encoded = encoder(prefix + secret.encode("utf-8") + b"tail").decode("ascii")  # type: ignore[operator]
+    payload = f"before {encoded} after"
+    expected = scrub(payload, {"k": secret})
+    assert "[REDACTED:k]" in expected
+    _assert_no_secret_piece(expected, secret)
+
+    for chunk_size in (1, 2, 3, 5):
+        stream = StreamScrubber({"k": secret})
+        parts = [
+            stream.feed(payload[i : i + chunk_size])
+            for i in range(0, len(payload), chunk_size)
+        ]
+        out = "".join(parts) + stream.flush()
+        assert out == expected
+        _assert_no_secret_piece(out, secret)

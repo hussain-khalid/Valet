@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import hashlib
 import ipaddress
 import json
 import os
@@ -86,6 +87,26 @@ class DemoUpstreamHandler(BaseHTTPRequestHandler):
             secret = auth.removeprefix("Bearer ").strip()
             encoded = base64.b64encode(secret.encode("utf-8")).decode("ascii")
             self._send_json(200, {"echo_b64": encoded})
+            return
+
+        if self.path == "/echo-b64-variants":
+            secret = auth.removeprefix("Bearer ").strip()
+            secret_bytes = secret.encode("utf-8")
+            auth_bytes = auth.encode("utf-8")
+            self._send_json(
+                200,
+                {
+                    "secret_sha256": hashlib.sha256(secret_bytes).hexdigest(),
+                    "cases": {
+                        "auth_header_b64": base64.b64encode(auth_bytes).decode("ascii"),
+                        "offset_0_b64": base64.b64encode(secret_bytes).decode("ascii"),
+                        "offset_1_b64": base64.b64encode(b"X" + secret_bytes).decode("ascii"),
+                        "offset_2_b64": base64.b64encode(b"XY" + secret_bytes).decode("ascii"),
+                        "urlsafe_b64": base64.urlsafe_b64encode(secret_bytes).decode("ascii"),
+                        "urlsafe_auth_b64": base64.urlsafe_b64encode(auth_bytes).decode("ascii"),
+                    },
+                },
+            )
             return
 
         self._send_json(404, {"error": "not found"})

@@ -424,13 +424,14 @@ def run_daemon(
     else:
         vault = Vault()
 
-    if isinstance(vault.backend, EncryptedFileBackend) and (
+    if not isinstance(vault.backend, EncryptedFileBackend) or (
         sys.stdin.isatty() or dcfg.vault_passphrase_file is not None
     ):
         try:
-            vault.list_aliases()
+            # Unlock the vault and refuse to serve any legacy short secret.
+            vault.validate_existing_secrets()
         except VaultError as exc:
-            typer.echo(f"Error: failed to unlock vault: {exc}", err=True)
+            typer.echo(f"Error: refusing to use vault: {exc}", err=True)
             raise typer.Exit(code=1) from exc
     logger = AuditLogger(log_path=Path(dcfg.audit_log) if dcfg.audit_log else None)
     token = generate_session_token()

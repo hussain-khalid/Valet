@@ -9,6 +9,12 @@ Valet is currently in `0.1.x` development. Security fixes are applied to the lat
 - **`valetd` never runs as root and never requires `CAP_SETUID`:** It runs as a dedicated unprivileged service user (`valet` / `_valet`) with no setuid binaries and no privilege-dropping.
 - **Isolated mode is proxy-only:** `exec` is unconditionally disabled in isolated mode (`valetd` refuses `POST /_valet/exec/{alias}` regardless of `strict` settings) so secrets never enter a child process environment.
 
+## Secret Minimum Length
+
+- Secrets must be at least **8 bytes** when encoded as UTF-8. Attempts to store shorter secrets fail with a clear validation error.
+- `valetd` also refuses to start or retrieve/use legacy stored secrets shorter than 8 UTF-8 bytes; replace or remove them before use.
+- Exact-match scrubbing covers base64 encodings at every byte alignment, including the partial adjacent characters that still carry secret bits.
+
 ## Rejected HTTP Request Path Patterns
 
 `valetd` rejects ambiguous or traversal-style request targets with `400 Bad Request` before policy evaluation (note: these rules apply to the URL **path**, not the query string, so query parameters may contain URLs, `@`, or `%2F`):

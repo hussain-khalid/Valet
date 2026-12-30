@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import gzip
+import json
 import os
 import stat
 import zlib
@@ -11,11 +13,13 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
+import pytest
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, RedirectResponse, StreamingResponse
+from starlette.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from valet import scrubber as scrubber_module
 from valet.audit import AuditLogger
 from valet.auth import generate_session_token, write_session_token
 from valet.config import PolicyConfig
@@ -90,15 +94,44 @@ def _make_policy() -> PolicyConfig:
     )
 
 
-def _make_vault(tmp_path: Path) -> Vault:
+def _make_vault(tmp_path: Path, secret: str = _FAKE_SECRET) -> Vault:
     v = Vault(
         backend=EncryptedFileBackend(
             vault_path=tmp_path / "vault.enc",
             passphrase_provider=lambda _c: "test-pw",
         )
     )
-    v.store("stripe", _FAKE_SECRET)
+    v.store("stripe", secret)
     return v
+
+
+def _make_ordinary_response_body() -> bytes:
+    raw_blob = bytes((i * 37 + 11) % 256 for i in range(240))
+    b64_std = base64.b64encode(raw_blob).decode("ascii")
+    b64_url = base64.urlsafe_b64encode(raw_blob).decode("ascii")
+    records = [
+        {"id": i, "name": f"Ordinary record {i}", "active": i % 2 == 0} for i in range(80)
+    ]
+    json_doc = json.dumps(
+        {
+            "status": "ok",
+            "records": records,
+            "csrf_token": "Zx9Qw2Er7Ty4Ui6Op1As3Df5Gh8Jk0Lm",
+            "request_id": "550e8400-e29b-41d4-a716-446655440000",
+        },
+        indent=2,
+    )
+    rows = "".join(
+        f"<tr><td>{i}</td><td>Ordinary row {i}</td><td>ok</td></tr>" for i in range(80)
+    )
+    html_doc = (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Ordinary page</title>"
+        "<style>.row { padding: 4px; color: #333; }</style></head>"
+        f"<body><h1>Report</h1><table>{rows}</table>"
+        f"<script>window.__B64_STD__ = {json.dumps(b64_std)};"
+        f"window.__B64_URL__ = {json.dumps(b64_url)};</script></body></html>"
+    )
+    return f"{json_doc}\n{html_doc}\n".encode()
 
 
 def test_write_session_token_permissions(tmp_path: Path) -> None:
@@ -210,6 +243,74 @@ async def test_proxy_auth_injection_scrubbing_redirects_and_sse(tmp_path: Path) 
             content=b"x" * 2048,
         )
         assert r_big.status_code == 413
+
+
+async def test_proxy_preserves_large_ordinary_response_with_8byte_secret_entropy_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scrubber_module, "_is_high_entropy_token", lambda _token: False)
+    secret = "8bytes!!"
+    body = _make_ordinary_response_body()
+    assert len(body) > 10_000
+
+    async def ordinary(_request: Request) -> Response:
+        return Response(content=body, media_type="application/json")
+
+    upstream_app = Starlette(routes=[Route("/v1/ordinary", ordinary, methods=["GET"])])
+    token = generate_session_token()
+    proxy_app = create_proxy_app(
+        ProxyConfig(
+            policy=_make_policy(),
+            vault=_make_vault(tmp_path, secret),
+            session_token=token,
+            require_token=True,
+            upstream_scheme="http",
+            allow_insecure_upstream_for_tests=True,
+            upstream_transport=httpx.ASGITransport(app=upstream_app),
+        )
+    )
+
+    transport = httpx.ASGITransport(app=proxy_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8443") as client:
+        r = await client.get("/stripe/v1/ordinary", headers={"X-Broker-Token": token})
+    assert r.status_code == 200
+    assert r.content == body
+
+
+async def test_proxy_refuses_legacy_short_secret(tmp_path: Path) -> None:
+    backend = EncryptedFileBackend(
+        vault_path=tmp_path / "vault.enc",
+        passphrase_provider=lambda _c: "test-pw",
+    )
+    backend._write_secrets({"stripe": "short_7"}, os.urandom(16), 1)
+    vault = Vault(backend=backend)
+
+    captured: list[dict[str, str]] = []
+
+    async def echo(request: Request) -> JSONResponse:
+        captured.append(dict(request.headers))
+        return JSONResponse({"ok": True})
+
+    upstream_app = Starlette(routes=[Route("/v1/echo", echo, methods=["GET"])])
+    token = generate_session_token()
+    proxy_app = create_proxy_app(
+        ProxyConfig(
+            policy=_make_policy(),
+            vault=vault,
+            session_token=token,
+            require_token=True,
+            upstream_scheme="http",
+            allow_insecure_upstream_for_tests=True,
+            upstream_transport=httpx.ASGITransport(app=upstream_app),
+        )
+    )
+
+    transport = httpx.ASGITransport(app=proxy_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8443") as client:
+        r = await client.get("/stripe/v1/echo", headers={"X-Broker-Token": token})
+    assert r.status_code == 503
+    assert "vault unavailable" in r.text
+    assert captured == []
 
 
 async def test_proxy_decompresses_compressed_upstream_and_drops_encoding_headers(

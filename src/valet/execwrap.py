@@ -15,7 +15,7 @@ from pathlib import Path
 from valet.audit import AuditLogger
 from valet.config import AllowedCommandRule, PolicyConfig
 from valet.scrubber import StreamScrubber
-from valet.vault import Vault
+from valet.vault import Vault, VaultError
 
 _BLOCKED_SHELL_COMMANDS = frozenset(
     {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "env", "printenv"}
@@ -237,12 +237,19 @@ def run_exec(alias: str, argv: list[str], config: ExecConfig) -> ExecResult:
             _audit(None, "denied", "denied_flag")
             raise ExecError(f"flag {bad_flag!r} is denied for command {matched_rule.argv!r}")
 
-    secret = config.vault.retrieve(alias)
+    try:
+        secret = config.vault.retrieve(alias)
+    except VaultError as exc:
+        _audit(None, "denied", "vault_unavailable")
+        raise ExecError(f"refusing to use secret for alias {alias!r}: {exc}") from exc
     if secret is None:
         _audit(None, "denied", "secret_not_in_vault")
         raise ExecError(f"secret not found in vault for alias {alias!r}")
 
-    known_secrets = config.vault.retrieve_all()
+    try:
+        known_secrets = config.vault.retrieve_all()
+    except VaultError:
+        known_secrets = {}
     if alias not in known_secrets:
         known_secrets[alias] = secret
 

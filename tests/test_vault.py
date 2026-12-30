@@ -161,17 +161,39 @@ def test_vault_and_cli_reject_short_secrets(
             passphrase_provider=lambda _c: "pw",
         )
     )
-    with pytest.raises(VaultError, match="12"):
-        test_vault.store("stripe", "short_key_1")
+    with pytest.raises(VaultError, match="8 bytes"):
+        test_vault.store("stripe", "short_7")
+
+    # The minimum is measured in UTF-8 bytes, not characters.
+    with pytest.raises(VaultError, match="8 bytes"):
+        test_vault.store("stripe", "ééé")
+    test_vault.store("stripe", "éééé")
+    test_vault.remove("stripe")
 
     runner = CliRunner()
     monkeypatch.setattr(cli, "_get_vault", lambda: test_vault)
     monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
-    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: "too_short")
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: "short_7")
     res = runner.invoke(cli.app, ["add", "stripe"])
     assert res.exit_code != 0
-    assert "12" in res.output
+    assert "8 bytes" in res.output
     assert test_vault.list_aliases() == []
+
+
+def test_vault_refuses_existing_short_secret_on_retrieve(tmp_path: Path) -> None:
+    backend = EncryptedFileBackend(
+        vault_path=tmp_path / "vault.enc",
+        passphrase_provider=lambda _confirm: "pw",
+    )
+    backend._write_secrets({"legacy": "short_7"}, os.urandom(16), 1)
+    test_vault = Vault(backend=backend)
+
+    assert test_vault.list_aliases() == ["legacy"]
+    with pytest.raises(VaultError, match="8 bytes"):
+        test_vault.retrieve("legacy")
+    with pytest.raises(VaultError, match="8 bytes"):
+        test_vault.retrieve_all()
+    assert test_vault.remove("legacy") is True
 
 
 def test_encrypted_file_rejects_passphrase_env_vars_and_cli_flags(

@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 _SERVICE_NAME = "valet"
 _ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _KDF_ITERATIONS = 600_000
-MIN_SECRET_LENGTH = 12
+MIN_SECRET_LENGTH = 8
 
 
 class VaultError(Exception):
@@ -37,9 +37,12 @@ def validate_alias(alias: str) -> str:
 
 
 def validate_secret(secret: str) -> str:
-    """Validate that *secret* meets the minimum length requirement."""
-    if not secret or len(secret) < MIN_SECRET_LENGTH:
-        raise VaultError(f"secret must be at least {MIN_SECRET_LENGTH} characters")
+    """Validate that *secret* is at least 8 UTF-8 bytes."""
+    size = len(secret.encode("utf-8"))
+    if not secret or size < MIN_SECRET_LENGTH:
+        raise VaultError(
+            f"secret must be at least {MIN_SECRET_LENGTH} bytes (UTF-8); got {size} bytes"
+        )
     return secret
 
 
@@ -142,9 +145,12 @@ class KeyringBackend:
     def retrieve(self, alias: str) -> str | None:
         alias = validate_alias(alias)
         try:
-            return keyring.get_password(self._service_name, alias)
+            value = keyring.get_password(self._service_name, alias)
         except Exception as exc:
             raise VaultError("failed to retrieve secret from OS keyring") from exc
+        if value is not None:
+            validate_secret(value)
+        return value
 
     def remove(self, alias: str) -> bool:
         alias = validate_alias(alias)
@@ -331,7 +337,10 @@ class EncryptedFileBackend:
         if not self._vault_path.exists():
             return None
         secrets, _, _ = self._read_secrets()
-        return secrets.get(alias)
+        value = secrets.get(alias)
+        if value is not None:
+            validate_secret(value)
+        return value
 
     def remove(self, alias: str) -> bool:
         alias = validate_alias(alias)
@@ -383,7 +392,20 @@ class Vault:
 
     def retrieve(self, alias: str) -> str | None:
         """Internal retrieval for proxy/exec modules only."""
-        return self._backend.retrieve(alias)
+        value = self._backend.retrieve(alias)
+        if value is not None:
+            try:
+                validate_secret(value)
+            except VaultError as exc:
+                raise VaultError(
+                    f"refusing to use stored secret for alias {alias!r}: {exc}"
+                ) from exc
+        return value
+
+    def validate_existing_secrets(self) -> None:
+        """Raise VaultError if any stored secret is shorter than the minimum."""
+        for alias in self.list_aliases():
+            self.retrieve(alias)
 
     def remove(self, alias: str) -> bool:
         return self._backend.remove(alias)

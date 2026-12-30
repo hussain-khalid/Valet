@@ -104,6 +104,41 @@ def _generate_variants(secret: str) -> list[str]:
     return unique
 
 
+def _b64_aligned_cores(secret: str) -> list[tuple[str, bool, bool]]:
+    """Return secret-only base64 substrings with their neighbour-overlap flags.
+
+    Each entry is ``(core, trim_before, trim_after)``.  For byte-offset *r* in
+    ``0, 1, 2`` within a 3-byte base64 block, the secret occupies bits
+    ``[8*r, 8*(r+L))``.  Only the full 6-bit characters entirely inside that
+    range are determined solely by the secret; a character on either side can
+    still contain secret bits mixed with surrounding bytes, so matching must
+    consume it as well.
+    """
+    if not secret:
+        return []
+
+    raw_bytes = secret.encode("utf-8")
+    length = len(raw_bytes)
+    entries: list[tuple[str, bool, bool]] = []
+    seen: set[str] = set()
+    for offset in (0, 1, 2):
+        bit_start = 8 * offset
+        bit_end = 8 * (offset + length)
+        char_start = (bit_start + 5) // 6
+        char_end = bit_end // 6
+        if char_end <= char_start:
+            continue
+        encoded = base64.b64encode((b"\x00" * offset) + raw_bytes).decode("ascii")
+        core_std = encoded[char_start:char_end]
+        trim_before = (bit_start % 6) != 0
+        trim_after = (bit_end % 6) != 0
+        for core in (core_std, core_std.replace("+", "-").replace("/", "_")):
+            if core and core not in seen:
+                seen.add(core)
+                entries.append((core, trim_before, trim_after))
+    return entries
+
+
 def _normalize_known_secrets(
     known_secrets: Mapping[str, str] | Sequence[str],
 ) -> dict[str, str]:
@@ -121,20 +156,48 @@ class Scrubber:
 
     def __init__(self, known_secrets: Mapping[str, str] | Sequence[str] = ()) -> None:
         secret_map = _normalize_known_secrets(known_secrets)
-        self._variant_to_alias: dict[str, str] = {}
+        # pattern text -> (alias, trim_before, trim_after)
+        variant_info: dict[str, tuple[str, bool, bool]] = {}
         for alias, secret in secret_map.items():
             for variant in _generate_variants(secret):
-                self._variant_to_alias.setdefault(variant, alias)
+                variant_info.setdefault(variant, (alias, False, False))
+            for core, trim_before, trim_after in _b64_aligned_cores(secret):
+                existing = variant_info.get(core)
+                if existing is None:
+                    variant_info[core] = (alias, trim_before, trim_after)
+                else:
+                    variant_info[core] = (
+                        existing[0],
+                        existing[1] or trim_before,
+                        existing[2] or trim_after,
+                    )
 
-        if self._variant_to_alias:
-            # Longest match first so prefixed variants (e.g. "Bearer <secret>") win
-            ordered = sorted(self._variant_to_alias.keys(), key=len, reverse=True)
+        self._variant_to_alias: dict[str, str] = {
+            text: info[0] for text, info in variant_info.items()
+        }
+
+        if variant_info:
+            # Longest match first so prefixed variants (e.g. "Bearer <secret>") win.
+            # Aligned base64 cores may consume one neighbouring base64 char on
+            # either side that still carries part of the secret's bits.
+            entries: list[tuple[str, str, int]] = []
+            for text, (alias, trim_before, trim_after) in variant_info.items():
+                # In a valid base64 encoding these neighbouring characters are
+                # present whenever the adjacent 6-bit group overlaps the secret.
+                before = "[A-Za-z0-9+/_-]" if trim_before else ""
+                after = "[A-Za-z0-9+/_-]" if trim_after else ""
+                pattern = before + re.escape(text) + after
+                max_len = len(text) + int(trim_before) + int(trim_after)
+                entries.append((pattern, alias, max_len))
+            entries.sort(key=lambda item: (item[2], len(item[0])), reverse=True)
             self._primary_re: re.Pattern[str] | None = re.compile(
-                "|".join(re.escape(v) for v in ordered)
+                "|".join(f"({pattern})" for pattern, _alias, _max_len in entries)
             )
-            self._max_variant_len = len(ordered[0])
+            self._entries = entries
+            self._max_variant_len = max(item[2] for item in entries)
         else:
             self._primary_re = None
+            self._entries = []
             self._max_variant_len = 0
 
     @property
@@ -152,7 +215,7 @@ class Scrubber:
         # Primary: exact + precomputed variants
         if self._primary_re is not None:
             result = self._primary_re.sub(
-                lambda m: f"[REDACTED:{self._variant_to_alias[m.group(0)]}]",
+                lambda m: f"[REDACTED:{self._entries[m.lastindex - 1][1]}]",  # type: ignore[operator]
                 result,
             )
 
