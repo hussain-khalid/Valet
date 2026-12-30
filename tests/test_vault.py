@@ -12,6 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from valet import cli
+from valet.config import load_policy
 from valet.vault import EncryptedFileBackend, KeyringBackend, Vault, VaultError
 
 
@@ -116,6 +117,7 @@ def test_cli_add_list_remove_and_rejects_argv_and_piped_stdin(
         )
     )
     monkeypatch.setattr(cli, "_get_vault", lambda: test_vault)
+    monkeypatch.chdir(tmp_path)
 
     # 1. Passing secret on argv is rejected
     res_argv = runner.invoke(cli.app, ["add", "stripe", "sk_test_FAKE_arg"])
@@ -129,12 +131,16 @@ def test_cli_add_list_remove_and_rejects_argv_and_piped_stdin(
     assert "interactive terminal" in res_pipe.output
     assert test_vault.list_aliases() == []
 
-    # 3. Interactive TTY + getpass succeeds
+    # 3. Interactive TTY + getpass succeeds; new alias prompts for its host.
     monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
     monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: "sk_test_FAKE_secret_999")
-    res_add = runner.invoke(cli.app, ["add", "stripe"])
+    res_add = runner.invoke(cli.app, ["add", "stripe"], input="api.stripe.com\n")
     assert res_add.exit_code == 0
     assert "sk_test_FAKE_secret_999" not in res_add.output
+    policy = load_policy(tmp_path / "policy.yaml")
+    assert policy.aliases["stripe"].allowed_hosts == ["api.stripe.com"]
+    assert policy.aliases["stripe"].inject is not None
+    assert policy.aliases["stripe"].inject.name == "Authorization"
 
     # 4. list prints aliases only, never secret values
     res_list = runner.invoke(cli.app, ["list"])
@@ -174,7 +180,8 @@ def test_vault_and_cli_reject_short_secrets(
     monkeypatch.setattr(cli, "_get_vault", lambda: test_vault)
     monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
     monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: "short_7")
-    res = runner.invoke(cli.app, ["add", "stripe"])
+    monkeypatch.chdir(tmp_path)
+    res = runner.invoke(cli.app, ["add", "stripe"], input="api.stripe.com\n")
     assert res.exit_code != 0
     assert "8 bytes" in res.output
     assert test_vault.list_aliases() == []

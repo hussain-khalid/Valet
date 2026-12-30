@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import getpass
 import json
+import os
+import secrets as py_secrets
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Annotated
 
 import typer
 import uvicorn
+import yaml
 
 from valet.audit import AuditLogger
 from valet.auth import (
@@ -54,7 +60,35 @@ def _stdin_is_tty() -> bool:
 
 
 def _default_daemon_config_path() -> Path:
+    """Resolve the daemon config the *CLI* should consult.
+
+    Dev mode is project-local: prefer an explicit override, then the
+    project-local `.valet/daemon.yaml` written by `valet init`, and only then
+    the host-installed `/etc/valet/daemon.yaml` (isolated mode).
+    """
+    env = os.environ.get("VALET_DAEMON_CONFIG")
+    if env:
+        return Path(env)
+    project_local = Path(".valet") / "daemon.yaml"
+    if project_local.exists():
+        return project_local
     return Path("/etc/valet/daemon.yaml")
+
+
+def _default_policy_path() -> Path:
+    """Resolve the default policy file for dev-mode commands."""
+    cfg_path = _default_daemon_config_path()
+    if cfg_path.exists():
+        try:
+            dcfg = load_daemon_config(cfg_path)
+        except PolicyError:
+            dcfg = None
+        if dcfg is not None and dcfg.policy_path:
+            return Path(dcfg.policy_path)
+    project_local = Path(".valet") / "policy.yaml"
+    if project_local.exists():
+        return project_local
+    return Path("policy.yaml")
 
 
 def _resolve_cli_mode() -> tuple[Path, str]:
@@ -98,9 +132,90 @@ def add_secret(
     _add_secret_impl(alias)
 
 
+def _ensure_alias_in_policy(alias: str) -> None:
+    """Interactive helper: ask for the API host of an unknown alias and update policy."""
+    if not _stdin_is_tty():
+        # Never block automation/piped invocations on a prompt.
+        return
+    policy_path = _default_policy_path()
+    if policy_path.exists():
+        try:
+            policy = load_policy(policy_path)
+        except PolicyError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        if alias in policy.aliases:
+            return
+
+    host = typer.prompt(
+        f"Allowed API host for '{alias}' (e.g. api.anthropic.com; egress is restricted to it)"
+    ).strip()
+    if (
+        not host
+        or "://" in host
+        or "/" in host
+        or ":" in host
+        or "@" in host
+        or "." not in host
+    ):
+        typer.echo(
+            f"Error: {host!r} is not a plain hostname (no scheme, path, port, or userinfo).",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    if alias == "anthropic":
+        inject_name, inject_format = "x-api-key", "{secret}"
+    else:
+        inject_name, inject_format = "Authorization", "Bearer {secret}"
+
+    original_text = policy_path.read_text(encoding="utf-8") if policy_path.exists() else None
+    data: dict = {}
+    if original_text is not None:
+        loaded = yaml.safe_load(original_text)
+        if not isinstance(loaded, dict):
+            typer.echo(
+                f"Error: {policy_path} is not a valid policy mapping; "
+                "fix it before adding aliases.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        data = loaded
+    data.setdefault("version", 1)
+    aliases = data.setdefault("aliases", {})
+    aliases[alias] = {
+        "allowed_hosts": [host.lower()],
+        "inject": {"type": "header", "name": inject_name, "format": inject_format},
+    }
+    try:
+        policy_path.parent.mkdir(parents=True, exist_ok=True)
+        policy_path.write_text(
+            yaml.safe_dump(data, default_flow_style=False, sort_keys=True), encoding="utf-8"
+        )
+    except OSError as exc:
+        typer.echo(f"Error: cannot update policy file {policy_path}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    try:
+        load_policy(policy_path)
+    except PolicyError as exc:
+        if original_text is not None:
+            policy_path.write_text(original_text, encoding="utf-8")
+        else:
+            policy_path.unlink(missing_ok=True)
+        typer.echo(f"Error: rejected by policy validation: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"Added alias '{alias}' (host {host.lower()}) to {policy_path}.")
+
+
 def _add_secret_impl(alias: str) -> None:
     try:
         validate_alias(alias)
+    except VaultError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    try:
+        _ensure_alias_in_policy(alias)
     except VaultError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -183,8 +298,11 @@ def _remove_secret_impl(alias: str) -> None:
 @app.command("serve")
 def serve_proxy(
     policy: Annotated[
-        Path, typer.Option("--policy", "-p", help="Path to YAML policy file.")
-    ] = Path("policy.yaml"),
+        Path | None,
+        typer.Option(
+            "--policy", "-p", help="Path to YAML policy file (default: .valet/policy.yaml)."
+        ),
+    ] = None,
     host: Annotated[str, typer.Option("--host", help="Bind host for HTTP proxy.")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", help="Bind port for HTTP proxy.")] = 8443,
     unix_socket: Annotated[
@@ -205,8 +323,9 @@ def serve_proxy(
         "WARNING: Dev mode: not a security boundary against a malicious agent.",
         err=True,
     )
+    policy_path = policy if policy is not None else _default_policy_path()
     try:
-        loaded_policy = load_policy(policy)
+        loaded_policy = load_policy(policy_path)
     except PolicyError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -265,8 +384,11 @@ def exec_command(
     ctx: typer.Context,
     alias: Annotated[str, typer.Argument(help="Policy alias name.")],
     policy: Annotated[
-        Path, typer.Option("--policy", "-p", help="Path to YAML policy file.")
-    ] = Path("policy.yaml"),
+        Path | None,
+        typer.Option(
+            "--policy", "-p", help="Path to YAML policy file (default: .valet/policy.yaml)."
+        ),
+    ] = None,
     audit_log: Annotated[
         Path | None, typer.Option("--audit-log", help="Path to JSONL audit log file.")
     ] = None,
@@ -275,8 +397,9 @@ def exec_command(
     ] = 30.0,
 ) -> None:
     """Run an allowlisted command with the alias secret injected into its environment."""
+    policy_path = policy if policy is not None else _default_policy_path()
     try:
-        loaded_policy = load_policy(policy)
+        loaded_policy = load_policy(policy_path)
     except PolicyError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -313,6 +436,50 @@ def exec_command(
     raise typer.Exit(code=result.exit_code)
 
 
+_INIT_TARGETS: dict[str, dict[str, tuple[str, str, str]]] = {
+    "claude-code": {
+        "anthropic": ("api.anthropic.com", "x-api-key", "{secret}"),
+    },
+    "docker": {
+        "anthropic": ("api.anthropic.com", "x-api-key", "{secret}"),
+    },
+    "cursor": {
+        "github": ("api.github.com", "Authorization", "token {secret}"),
+    },
+}
+
+
+def _init_key_prompt(target: str) -> tuple[str, str]:
+    """Return (alias, human label) for the hidden key prompt of a target."""
+    if target == "cursor":
+        return "github", "GitHub token"
+    return "anthropic", "Anthropic API key"
+
+
+def _ensure_dev_passphrase_file(preferred: Path | None = None) -> Path:
+    """Create a random per-user vault passphrase file if none exists (0600)."""
+    from valet.vault import default_data_dir
+
+    if preferred is not None:
+        passphrase_file = preferred
+        data_dir = preferred.parent
+    else:
+        data_dir = default_data_dir()
+        passphrase_file = data_dir / "vault_passphrase"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(data_dir, 0o700)
+    except OSError:
+        pass
+    if not passphrase_file.exists():
+        passphrase_file.write_text(py_secrets.token_urlsafe(32) + "\n", encoding="utf-8")
+    try:
+        os.chmod(passphrase_file, 0o600)
+    except OSError:
+        pass
+    return passphrase_file
+
+
 @app.command("init")
 def init_cmd(
     target: Annotated[
@@ -325,12 +492,12 @@ def init_cmd(
     ] = Path(".valet"),
     force: Annotated[
         bool,
-        typer.Option("--force", help="Overwrite existing policy.yaml / daemon.yaml."),
+        typer.Option("--force", help="Discard an existing .valet/policy.yaml and regenerate."),
     ] = False,
 ) -> None:
-    """Scaffold starter Valet configs and print agent setup instructions."""
+    """Set up Valet for an agent: write dev config + policy and store the key (hidden prompt)."""
     normalized = target.strip().lower()
-    if normalized not in {"claude-code", "cursor", "docker"}:
+    if normalized not in _INIT_TARGETS:
         typer.echo(
             "Error: --for must be one of: claude-code, cursor, docker",
             err=True,
@@ -347,59 +514,200 @@ def init_cmd(
         )
         raise typer.Exit(code=1)
 
-    policy_yaml = (
-        "version: 1\n"
-        "strict: true\n"
-        "aliases:\n"
-        "  anthropic:\n"
-        "    allowed_hosts: [\"api.anthropic.com\"]\n"
-        "    inject:\n"
-        "      type: header\n"
-        "      name: x-api-key\n"
-        "      format: \"{secret}\"\n"
-        "  github:\n"
-        "    allowed_hosts: [\"api.github.com\"]\n"
-        "    inject:\n"
-        "      type: header\n"
-        "      name: Authorization\n"
-        "      format: \"token {secret}\"\n"
+    # Reuse the existing dev passphrase when regenerating so the vault (and any
+    # already-stored secrets) remain readable after `--force`.
+    preferred_passphrase: Path | None = None
+    if daemon_file.exists():
+        try:
+            old_cfg = load_daemon_config(daemon_file)
+        except PolicyError:
+            old_cfg = None
+        if old_cfg is not None and old_cfg.vault_passphrase_file is not None:
+            preferred_passphrase = Path(old_cfg.vault_passphrase_file)
+    passphrase_file = _ensure_dev_passphrase_file(preferred_passphrase)
+    daemon_doc = {
+        "version": 1,
+        "mode": "dev",
+        "policy_path": str(policy_file.resolve()),
+        "vault_passphrase_file": str(passphrase_file.resolve()),
+    }
+    daemon_file.write_text(
+        yaml.safe_dump(daemon_doc, default_flow_style=False, sort_keys=True), encoding="utf-8"
     )
-    container_line = "container_mode: true\n" if normalized == "docker" else ""
-    daemon_yaml = (
-        "version: 1\n"
-        "mode: isolated\n"
-        f"{container_line}"
-        "strict: true\n"
-        f"policy_path: {policy_file}\n"
+    typer.echo(f"Created {daemon_file} (dev mode, vault passphrase at {passphrase_file}).")
+
+    data: dict = {"version": 1, "strict": True, "aliases": {}}
+    aliases = data.setdefault("aliases", {})
+    for alias, (host, header_name, header_format) in _INIT_TARGETS[normalized].items():
+        aliases[alias] = {
+            "allowed_hosts": [host],
+            "inject": {"type": "header", "name": header_name, "format": header_format},
+        }
+    policy_file.write_text(
+        yaml.safe_dump(data, default_flow_style=False, sort_keys=True), encoding="utf-8"
     )
-
-    policy_file.write_text(policy_yaml, encoding="utf-8")
-    daemon_file.write_text(daemon_yaml, encoding="utf-8")
-
-    typer.echo(f"Created {policy_file} and {daemon_file} (target={normalized}).")
-    typer.echo("\nNext steps:")
-    if normalized == "claude-code":
-        typer.echo("  1. Add your key in a human terminal: valet admin add anthropic")
-        typer.echo("  2. Start valetd (isolated user) or valet serve (dev mode)")
-        typer.echo("  3. Point Claude Code at Valet with a dummy key:")
-        typer.echo("     export ANTHROPIC_BASE_URL=http://127.0.0.1:8443/anthropic")
-        typer.echo("     export ANTHROPIC_API_KEY=dummy-key-replaced-by-valet")
-    elif normalized == "cursor":
-        typer.echo("  1. Add your keys in a human terminal: valet admin add github")
-        typer.echo("  2. Add Valet MCP to Cursor (.cursor/mcp.json):")
+    try:
+        load_policy(policy_file)
+    except PolicyError as exc:
+        typer.echo(f"Error: generated policy is invalid: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    for alias, (host, header_name, header_format) in _INIT_TARGETS[normalized].items():
         typer.echo(
-            '     {"mcpServers": {"valet": {"command": "python3", '
+            f"Policy alias '{alias}' -> https://{host} "
+            f"(header {header_name}, format {header_format!r})."
+        )
+
+    # Hidden prompt for the key (never piped, never in argv).
+    key_alias, key_label = _init_key_prompt(normalized)
+    stored = False
+    if not _stdin_is_tty():
+        typer.echo(
+            f"No interactive terminal: skipping the {key_label} prompt. "
+            f"Add it later with: valet admin add {key_alias}",
+            err=True,
+        )
+    else:
+        key = getpass.getpass(f"Enter {key_label} (hidden; Enter to skip): ")
+        if key:
+            try:
+                vault = Vault(
+                    backend=EncryptedFileBackend(passphrase_file=passphrase_file)
+                )
+                vault.store(key_alias, key)
+                stored = True
+            except VaultError as exc:
+                typer.echo(f"Error: failed to store {key_alias} key: {exc}", err=True)
+                raise typer.Exit(code=1) from exc
+        else:
+            typer.echo(f"No key entered; add one later with: valet admin add {key_alias}")
+    if stored:
+        typer.echo(f"Stored your {key_label} in the local vault under alias '{key_alias}'.")
+
+    typer.echo("Dev mode: not a security boundary against a malicious agent.")
+    if normalized == "claude-code":
+        typer.echo("Next: valet run -- claude")
+    elif normalized == "cursor":
+        typer.echo("Next: add Valet MCP to Cursor (.cursor/mcp.json):")
+        typer.echo(
+            '  {"mcpServers": {"valet": {"command": "python3", '
             '"args": ["examples/mcp_server.py"]}}}'
         )
     else:
-        typer.echo("  1. Create deploy/secrets/vault_passphrase (chmod 0400)")
+        typer.echo("Next: docker compose -f deploy/docker-compose.yml up -d --build")
+
+
+def _build_agent_env(token: str, port: int) -> dict[str, str]:
+    """Environment for a dev-mode agent child (e.g. Claude Code)."""
+    env = dict(os.environ)
+    env["VALET_PROXY_URL"] = f"http://127.0.0.1:{port}"
+    env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{port}/anthropic"
+    # Never let the real key reach the agent process: Claude Code sends this
+    # value as x-api-key to the proxy, which overwrites it on egress.
+    env["ANTHROPIC_API_KEY"] = "dummy-key-replaced-by-valet"
+    # Claude Code sends ANTHROPIC_CUSTOM_HEADERS lines on every request.
+    # X-Broker-Token is what authenticates it to Valet; preserve any other
+    # custom headers the user already configured.
+    existing_headers = env.get("ANTHROPIC_CUSTOM_HEADERS", "")
+    header_lines = []
+    for line in existing_headers.splitlines():
+        if not line.strip():
+            continue
+        name = line.split(":", 1)[0].strip().lower()
+        if name != "x-broker-token":
+            header_lines.append(line)
+    header_lines.append(f"X-Broker-Token: {token}")
+    env["ANTHROPIC_CUSTOM_HEADERS"] = "\n".join(header_lines)
+    # Real auth tokens have no business reaching the agent's environment.
+    env.pop("ANTHROPIC_AUTH_TOKEN", None)
+    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    return env
+
+
+@app.command(
+    "run",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def run_cmd(
+    ctx: typer.Context,
+    policy: Annotated[
+        Path | None,
+        typer.Option(
+            "--policy", "-p", help="Path to YAML policy file (default: .valet/policy.yaml)."
+        ),
+    ] = None,
+    audit_log: Annotated[
+        Path | None,
+        typer.Option("--audit-log", help="Path to JSONL audit log file."),
+    ] = None,
+) -> None:
+    """Start the dev proxy and run COMMAND with Claude-Code-compatible env vars (dev mode)."""
+    argv = list(ctx.args)
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    if not argv:
+        typer.echo("Error: no command given. Usage: valet run -- claude", err=True)
+        raise typer.Exit(code=2)
+
+    cfg_path, mode = _resolve_cli_mode()
+    if mode == "isolated":
         typer.echo(
-            "  2. Start the sidecar stack: docker compose -f deploy/docker-compose.yml up -d"
+            f"Error: 'valet run' is a dev-mode command (config {cfg_path} has mode=isolated); "
+            "use the isolated agent/proxy setup instead.",
+            err=True,
         )
+        raise typer.Exit(code=1)
+
+    policy_path = policy if policy is not None else _default_policy_path()
+    try:
+        loaded_policy = load_policy(policy_path)
+    except PolicyError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    token = generate_session_token()
+    proxy_app = create_proxy_app(
+        ProxyConfig(
+            policy=loaded_policy,
+            vault=_get_vault(),
+            session_token=token,
+            require_token=True,
+            audit_logger=AuditLogger(log_path=audit_log),
+        )
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(proxy_app, host="127.0.0.1", port=0, log_level="warning")
+    )
+    server_thread = threading.Thread(target=server.run, daemon=True)
+    server_thread.start()
+
+    wait_until = time.monotonic() + 15.0
+    while not server.started and time.monotonic() < wait_until:
+        time.sleep(0.05)
+    if not server.started:
+        server.should_exit = True
+        typer.echo("Error: dev proxy failed to start.", err=True)
+        raise typer.Exit(code=1)
+    port = int(server.servers[0].sockets[0].getsockname()[1])  # type: ignore[union-attr]
+
+    typer.echo("Dev mode: not a security boundary against a malicious agent.", err=True)
+    typer.echo(f"Proxy: http://127.0.0.1:{port}/<alias>/<path>", err=True)
+    child_env = _build_agent_env(token=token, port=port)
+    try:
+        completed = subprocess.run(argv, env=child_env, check=False)
+        exit_code = completed.returncode
+    except KeyboardInterrupt:
+        exit_code = 130
+    except FileNotFoundError as exc:
         typer.echo(
-            "  3. Add keys: docker compose -f deploy/docker-compose.yml "
-            "exec valet valet admin add anthropic"
+            f"Error: cannot start {argv[0]!r} ({exc.strerror}); "
+            "is it installed and on PATH?",
+            err=True,
         )
+        exit_code = 127
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=5.0)
+    raise typer.Exit(code=exit_code)
 
 
 @app.command("audit")

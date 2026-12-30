@@ -45,25 +45,66 @@ It starts an isolated `valetd` container, a local HTTPS fake upstream with a fre
 
 ### 1. Install
 
+Requires Python **3.11+** for local/host installs, or Docker Compose for container sidecar mode:
+
+- **Local CLI (`valet` + `valetd`):**
+  ```bash
+  uv sync --python 3.12
+  # Or with pip in a venv:
+  python3.12 -m venv .venv && source .venv/bin/activate && pip install -e .
+  # Or install globally as a CLI tool:
+  uv tool install .   # or pipx install .
+  ```
+- **Isolated: Container Sidecar (recommended for untrusted agents):**
+  See [deploy/README.md](deploy/README.md) (`docker compose -f deploy/docker-compose.yml up -d --build`).
+- **Isolated: Separate OS User on Host (Linux / macOS):**
+  Run `./deploy/install.sh --dry-run` then `sudo ./deploy/install.sh`, and follow [deploy/install.md](deploy/install.md).
+
+### 2. First run with Claude Code (dev mode, two commands)
+
+From the project you want the agent to work in:
+
 ```bash
-uv sync --python 3.12
+valet init --for claude-code   # writes .valet/ configs; prompts hidden for your Anthropic key
+valet run -- claude             # starts a loopback proxy and launches Claude Code
 ```
 
-### 2. Add secrets (human-only terminal)
+- `valet init --for claude-code` writes `.valet/daemon.yaml` and `.valet/policy.yaml`
+  (alias `anthropic` -> `api.anthropic.com`, injecting `x-api-key`), creates a
+  per-user `0600` vault passphrase file, and asks for the key with hidden input
+  (`Enter` skips; add it later with `valet admin add anthropic`). It refuses to
+  overwrite existing files unless you pass `--force`.
+- `valet run -- claude` starts an ephemeral loopback proxy on a random port and runs
+  the command with `ANTHROPIC_BASE_URL` pointed at `.../anthropic`, a dummy
+  `ANTHROPIC_API_KEY` (never the real key), and `ANTHROPIC_CUSTOM_HEADERS`
+  carrying `X-Broker-Token`. It strips inherited `ANTHROPIC_AUTH_TOKEN` /
+  `CLAUDE_CODE_OAUTH_TOKEN`. Requires Claude Code with `ANTHROPIC_CUSTOM_HEADERS`
+  support (verified locally with v2.1.69).
+- `valet init --for cursor` and `valet init --for docker` scaffold starter configs for
+  those targets.
+- **Dev mode is not a security boundary against a malicious agent.** Use one of the
+  isolated modes above for untrusted or autonomous agents.
+
+### 3. Manual / advanced setup (dev mode)
 
 Secrets must be added **by the human in a separate terminal** — never paste a key into an agent chat (pasting a key into chat has already leaked it into the model context).
 
 ```bash
-valet add stripe
-valet add github
+valet admin add stripe
+valet admin add github
 ```
 
-- `valet add <alias>` prompts for the secret via hidden terminal input (`getpass`) and rejects piped stdin or CLI arguments.
-- Secrets are stored in the OS keychain via `keyring`, with an encrypted-file fallback (`~/.local/share/valet/vault.enc`, PBKDF2-HMAC-SHA256 + Fernet) when no keychain is available.
+- For an alias not yet in `.valet/policy.yaml`, `valet admin add <alias>` prompts for
+  its allowed host and adds an `Authorization: Bearer {secret}` policy alias.
+- `valet add` / `valet admin add` prompt for the secret via hidden terminal input
+  (`getpass`) and reject piped stdin or CLI arguments.
+- Secrets are stored in the OS keychain via `keyring`, with an encrypted-file fallback
+  (`~/.local/share/valet/vault.enc`, PBKDF2-HMAC-SHA256 + Fernet) when no keychain is
+  available. In dev mode with `.valet/daemon.yaml`, the configured passphrase file is used.
 - `valet list` prints alias names only; there is no CLI command to print raw secret values.
 - `valet remove <alias>` deletes a stored secret.
 
-### 3. Start the HTTP egress proxy
+### 4. Start the HTTP egress proxy manually
 
 ```bash
 valet serve --policy examples/policy.yaml --port 8443
@@ -71,7 +112,7 @@ valet serve --policy examples/policy.yaml --port 8443
 
 `valet serve` prints the proxy URL (`http://127.0.0.1:8443/<alias>/<path>`) and the session token file location (`~/.local/share/valet/session.token`, `0600`). You can also bind a `0600` Unix domain socket with `--unix-socket /tmp/valet.sock`.
 
-### 4. Run allowlisted CLIs with `valet exec`
+### 5. Run allowlisted CLIs with `valet exec`
 
 ```bash
 valet exec github --policy examples/policy.yaml -- gh pr list

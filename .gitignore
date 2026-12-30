@@ -13,3 +13,4 @@ aliases.json
 *.log
 *.sock
 deploy/secrets/vault_passphrase
+.valet/

@@ -465,6 +465,7 @@ aliases:
     )
 
     daemon_cfg = tmp_path / "daemon.yaml"
+    monkeypatch.setenv("VALET_DAEMON_CONFIG", str(daemon_cfg))
     daemon_cfg.write_text(
         f"""version: 1
 mode: dev
