@@ -324,10 +324,21 @@ def test_sigterm_kills_process_group(tmp_path: Path) -> None:
         strict=False,
     )
 
+    previous_handler = signal.getsignal(signal.SIGTERM)
+
     def _send_sigterm() -> None:
         deadline = time.monotonic() + 3.0
         while not pid_file.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
+        # run_exec installs its SIGTERM handler right after spawning the child.
+        # Wait until that handler is in place so this test cannot kill pytest.
+        while (
+            signal.getsignal(signal.SIGTERM) == previous_handler
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        if signal.getsignal(signal.SIGTERM) == previous_handler:
+            return
         os.kill(os.getpid(), signal.SIGTERM)
 
     t = threading.Thread(target=_send_sigterm, daemon=True)

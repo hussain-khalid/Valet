@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import urllib.parse
 from pathlib import Path
 
@@ -101,6 +102,40 @@ def _require_docker() -> None:
         pytest.skip("docker daemon is not running")
 
 
+def _ensure_secret_owned_by_valet(path: Path) -> None:
+    """Compose file secrets bind-mount host ownership on Linux.
+
+    The compose file's uid/gid/mode fields are Swarm-only and ignored for
+    file-backed secrets outside Swarm, so the host file must be readable by
+    the container's valet user (10001:10001).
+    """
+    if not sys.platform.startswith("linux"):
+        return
+    st = path.stat()
+    if (st.st_uid, st.st_gid) == (10001, 10001):
+        return
+    if os.geteuid() == 0:
+        os.chown(path, 10001, 10001)
+        return
+    sudo = shutil.which("sudo")
+    cmd = ["chown", "10001:10001", str(path)]
+    if sudo is None:
+        pytest.fail(
+            f"secret file {path} must be owned by 10001:10001; run: sudo {' '.join(cmd)}"
+        )
+    proc = subprocess.run(
+        [sudo, "-n", *cmd],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        pytest.fail(
+            f"secret file {path} must be owned by 10001:10001; run: sudo {' '.join(cmd)}\n"
+            f"sudo stderr: {proc.stderr.strip()}"
+        )
+
+
 @pytest.mark.integration
 def test_container_sidecar_live_isolation_and_e2e_scrubbing(tmp_path: Path) -> None:
     _require_docker()
@@ -111,6 +146,7 @@ def test_container_sidecar_live_isolation_and_e2e_scrubbing(tmp_path: Path) -> N
         secret_file.write_text("integration-test-passphrase-123\n", encoding="utf-8")
         os.chmod(secret_file, 0o400)
         created_secret = True
+    _ensure_secret_owned_by_valet(secret_file)
 
     policy_file = _DEPLOY_DIR / "policy.container.yaml"
     orig_policy_text = policy_file.read_text(encoding="utf-8")
@@ -184,9 +220,12 @@ def test_container_sidecar_live_isolation_and_e2e_scrubbing(tmp_path: Path) -> N
             "    elif b'Vault passphrase' in buf and not sent_p1:\n"
             f"        os.write(fd, {pw.encode()!r} + b'\\n'); sent_p1 = True\n"
             "_, st = os.waitpid(pid, 0)\n"
-            "raise SystemExit(os.waitstatus_to_exitcode(st))\n"
+            "code = os.waitstatus_to_exitcode(st)\n"
+            "if code != 0:\n"
+            "    os.write(2, buf)\n"
+            "raise SystemExit(code)\n"
         )
-        subprocess.run(
+        add_res = subprocess.run(
             [
                 "docker",
                 "compose",
@@ -199,10 +238,15 @@ def test_container_sidecar_live_isolation_and_e2e_scrubbing(tmp_path: Path) -> N
                 "-c",
                 add_script,
             ],
-            check=True,
+            check=False,
             capture_output=True,
             text=True,
             timeout=30,
+        )
+        assert add_res.returncode == 0, (
+            f"valet admin add failed with exit {add_res.returncode}\n"
+            f"stdout:\n{add_res.stdout}\n"
+            f"stderr:\n{add_res.stderr}"
         )
 
         # 3. Call /echo/headers, disallowed host, and ".." path from agent container
@@ -299,5 +343,4 @@ print(json.dumps({
             timeout=60,
         )
         if created_secret and secret_file.exists():
-            os.chmod(secret_file, 0o600)
             secret_file.unlink()

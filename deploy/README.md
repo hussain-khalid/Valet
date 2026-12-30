@@ -11,9 +11,17 @@ In container mode, `valetd` reads the encrypted-vault passphrase from a Docker s
 
 ```bash
 cp deploy/secrets/vault_passphrase.example deploy/secrets/vault_passphrase
-chmod 0400 deploy/secrets/vault_passphrase
 # Edit deploy/secrets/vault_passphrase with a strong passphrase
+sudo chown 10001:10001 deploy/secrets/vault_passphrase
+sudo chmod 0400 deploy/secrets/vault_passphrase
 ```
+
+> [!IMPORTANT]
+> Outside Docker Swarm, Compose ignores `uid`, `gid`, and `mode` on file-backed
+> secrets and bind-mounts the host file as-is. The host file must therefore be
+> owned by `10001:10001` (`valet`) with mode `0400` so the non-root `valet`
+> container can read it on Linux. Keep it out of version control; read or edit
+> it later with `sudo`.
 
 ## 2. Start the Stack
 
