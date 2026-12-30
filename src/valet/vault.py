@@ -194,12 +194,12 @@ def _reject_forbidden_passphrase_env_vars() -> None:
         if os.environ.get(var) is not None:
             raise VaultError(
                 f"passphrase environment variable {var!r} is forbidden; "
-                "use hidden terminal prompt, keychain entry, or container secret file"
+                "use hidden terminal prompt, keychain entry, or a passphrase file"
             )
 
 
 def read_passphrase_file(path: Path) -> str:
-    """Read encrypted-vault passphrase from a 0400/0600 regular file (container mode)."""
+    """Read encrypted-vault passphrase from a 0400/0600 regular file."""
     _reject_forbidden_passphrase_env_vars()
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:

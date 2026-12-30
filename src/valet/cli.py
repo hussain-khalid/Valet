@@ -19,7 +19,7 @@ from valet.auth import (
 from valet.config import PolicyError, load_daemon_config, load_policy
 from valet.execwrap import ExecConfig, ExecError, run_exec
 from valet.proxy import ProxyConfig, create_proxy_app
-from valet.vault import Vault, VaultError, validate_alias
+from valet.vault import EncryptedFileBackend, Vault, VaultError, validate_alias
 
 app = typer.Typer(
     name="valet",
@@ -35,6 +35,16 @@ app.add_typer(admin_app, name="admin")
 
 
 def _get_vault() -> Vault:
+    cfg_path = _default_daemon_config_path()
+    if cfg_path.exists():
+        try:
+            dcfg = load_daemon_config(cfg_path)
+        except PolicyError:
+            dcfg = None
+        if dcfg is not None and dcfg.vault_passphrase_file is not None:
+            return Vault(
+                backend=EncryptedFileBackend(passphrase_file=Path(dcfg.vault_passphrase_file))
+            )
     return Vault()
 
 

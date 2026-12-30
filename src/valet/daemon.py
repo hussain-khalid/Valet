@@ -8,6 +8,7 @@ import ctypes.util
 import logging
 import os
 import resource
+import socket
 import stat
 import sys
 from collections.abc import Callable, Mapping
@@ -187,6 +188,10 @@ def verify_isolated_file_permissions(
         allowed_uids,
         allow_container_token_read=(dcfg.container_mode or bool(dcfg.allowed_gids)),
     )
+    if dcfg.vault_passphrase_file is not None:
+        _check_secret_file_perms(
+            "vault passphrase", Path(dcfg.vault_passphrase_file), allowed_uids
+        )
     _check_config_file_perms("policy", resolved_policy, allowed_uids)
     if daemon_config_path is not None:
         _check_config_file_perms("daemon config", daemon_config_path, allowed_uids)
@@ -239,10 +244,66 @@ class PeerCredH11Protocol(H11Protocol):
             self._peer_creds = get_peer_credentials(sock)
 
 
+def _systemd_listen_fd(expected_socket_path: Path) -> int | None:
+    """Return the systemd-passed LISTEN_FDS socket matching *expected_socket_path*."""
+    if os.environ.get("LISTEN_PID") != str(os.getpid()):
+        return None
+    raw = os.environ.get("LISTEN_FDS")
+    if raw is None:
+        return None
+    try:
+        count = int(raw)
+    except ValueError as exc:
+        raise DaemonError(f"invalid LISTEN_FDS value {raw!r}") from exc
+    if count <= 0:
+        return None
+
+    expected = expected_socket_path.resolve()
+    for fd in range(3, 3 + count):
+        try:
+            probe = socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM)
+        except OSError:
+            continue
+        try:
+            if probe.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
+                continue
+            accept_conn = getattr(socket, "SO_ACCEPTCONN", None)
+            if accept_conn is not None:
+                try:
+                    if not probe.getsockopt(socket.SOL_SOCKET, accept_conn):
+                        continue
+                except OSError:
+                    pass
+            name = probe.getsockname()
+        except OSError:
+            continue
+        finally:
+            probe.close()
+        if isinstance(name, bytes):
+            name = os.fsdecode(name)
+        if isinstance(name, str) and Path(name).resolve() == expected:
+            return fd
+    raise DaemonError(
+        f"systemd passed {count} socket(s) via LISTEN_FDS but none matches {expected_socket_path}"
+    )
+
+
 def create_unix_uvicorn_config(
-    app: Starlette, sock_path: Path, log_level: str = "warning"
+    app: Starlette,
+    sock_path: Path,
+    log_level: str = "warning",
+    *,
+    fd: int | None = None,
 ) -> uvicorn.Config:
     """Create a uvicorn Config bound to a Unix domain socket with PeerCredH11Protocol."""
+    if fd is not None:
+        return uvicorn.Config(
+            app,
+            fd=fd,
+            http=PeerCredH11Protocol,
+            access_log=False,
+            log_level=log_level,
+        )
     return uvicorn.Config(
         app,
         uds=str(sock_path),
@@ -319,9 +380,14 @@ def build_daemon_agent_app(
         )
 
     if dcfg.mode == "isolated" and not dcfg.container_mode:
-        # Empty allowed_uids in isolated host mode must deny everyone (not disable checks)
-        allowed_uids: list[int] | None = list(dcfg.allowed_uids)
-        allowed_gids: list[int] | None = list(dcfg.allowed_gids) if dcfg.allowed_gids else None
+        # If both allowlists are empty in isolated host mode, deny everyone.
+        allowed_gids = list(dcfg.allowed_gids) if dcfg.allowed_gids else None
+        if dcfg.allowed_uids:
+            allowed_uids: list[int] | None = list(dcfg.allowed_uids)
+        elif allowed_gids is not None:
+            allowed_uids = None
+        else:
+            allowed_uids = []
     else:
         allowed_uids = list(dcfg.allowed_uids) if dcfg.allowed_uids else None
         allowed_gids = list(dcfg.allowed_gids) if dcfg.allowed_gids else None
@@ -469,18 +535,30 @@ def run_daemon(
 
     if dcfg.socket_path is not None:
         sock_path = Path(dcfg.socket_path)
-        if sock_path.exists():
-            sock_path.unlink()
-        typer.echo(f"valetd listening on unix://{sock_path}")
+        try:
+            inherited_fd = _systemd_listen_fd(sock_path)
+        except DaemonError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        if inherited_fd is None:
+            if sock_path.exists():
+                sock_path.unlink()
+            typer.echo(f"valetd listening on unix://{sock_path}")
+            ucfg = create_unix_uvicorn_config(agent_app, sock_path, log_level="warning")
+        else:
+            typer.echo(f"valetd listening on systemd socket {sock_path} (fd {inherited_fd})")
+            ucfg = create_unix_uvicorn_config(
+                agent_app, sock_path, log_level="warning", fd=inherited_fd
+            )
         typer.echo(f"Session token file: {token_path}")
         typer.echo(f"Audit log: {logger.log_path}")
-        ucfg = create_unix_uvicorn_config(agent_app, sock_path, log_level="warning")
         server = uvicorn.Server(ucfg)
         orig_startup = server.startup
 
         async def _startup_with_perms(sockets: list[object] | None = None) -> None:
             await orig_startup(sockets=sockets)  # type: ignore[arg-type]
-            set_unix_socket_permissions(sock_path, 0o660, gid=agent_gid)
+            if inherited_fd is None:
+                set_unix_socket_permissions(sock_path, 0o660, gid=agent_gid)
             asyncio.create_task(_periodic_perm_watch(server))
 
         server.startup = _startup_with_perms  # type: ignore[method-assign]

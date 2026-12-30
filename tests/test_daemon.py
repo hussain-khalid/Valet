@@ -572,6 +572,113 @@ def test_valetd_refuses_legacy_secret_until_admin_removes_it(
     assert old_secret not in started_res.output  # type: ignore[attr-defined]
 
 
+def test_host_daemon_config_allows_vault_passphrase_file(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "daemon.yaml"
+    cfg_path.write_text(
+        f"""version: 1
+mode: isolated
+strict: true
+socket_path: /run/valet/valet.sock
+allowed_gids: [1001]
+policy_path: /etc/valet/policy.yaml
+token_file: /run/valet/session.token
+audit_log: /var/lib/valet/audit.jsonl
+vault_passphrase_file: {tmp_path / "vault_passphrase"}
+""",
+        encoding="utf-8",
+    )
+    cfg = load_daemon_config(cfg_path)
+    assert cfg.container_mode is False
+    assert cfg.vault_passphrase_file == str(tmp_path / "vault_passphrase")
+
+
+def test_systemd_listen_fd_accepts_matching_socket_and_rejects_mismatch(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    script = """
+import os
+import socket
+import sys
+from pathlib import Path
+from valet.daemon import DaemonError, _systemd_listen_fd
+
+sock_path, bad_path = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.listen()
+if s.fileno() != 3:
+    os.dup2(s.fileno(), 3)
+os.environ["LISTEN_PID"] = str(os.getpid())
+os.environ["LISTEN_FDS"] = "1"
+assert _systemd_listen_fd(Path(sock_path)) == 3
+try:
+    _systemd_listen_fd(Path(bad_path))
+except DaemonError:
+    print("ok")
+else:
+    raise SystemExit("expected mismatch rejection")
+"""
+    import shutil
+    import tempfile
+
+    short_dir = Path(tempfile.mkdtemp(prefix="valet_fd_", dir="/tmp"))
+    try:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(short_dir / "valet.sock"),
+                str(short_dir / "other.sock"),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    finally:
+        shutil.rmtree(short_dir, ignore_errors=True)
+    assert res.stdout.strip() == "ok"
+
+
+async def test_allowed_gids_accepts_supplementary_group_membership(tmp_path: Path) -> None:
+    from valet.daemon import build_daemon_agent_app
+
+    async def ok(_req: Request) -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    upstream_app = Starlette(routes=[Route("/v1/charges", ok, methods=["GET"])])
+    token = generate_session_token()
+    dcfg = DaemonConfig(
+        mode="isolated",
+        socket_path=str(tmp_path / "valet.sock"),
+        allowed_gids=[2001],
+        policy_path=str(tmp_path / "policy.yaml"),
+        token_file=str(tmp_path / "session.token"),
+    )
+    app = build_daemon_agent_app(
+        dcfg=dcfg,
+        policy=_make_policy(),
+        vault=_make_vault(tmp_path),
+        session_token=token,
+        peer_cred_resolver=lambda _s: PeerCredentials(
+            uid=1001, gid=1001, gids=frozenset({1001, 2001})
+        ),
+        upstream_scheme="http",
+        allow_insecure_upstream_for_tests=True,
+        upstream_transport=httpx.ASGITransport(app=upstream_app),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8443"
+    ) as client:
+        r = await client.get("/stripe/v1/charges", headers={"X-Broker-Token": token})
+    assert r.status_code == 200
+
+
 def test_agent_routes_have_no_admin_routes_and_admin_socket_0600(tmp_path: Path) -> None:
     import os
     import stat
@@ -671,6 +778,7 @@ def test_write_session_token_preserves_setgid_and_accepts_gid(
         chmod_calls.append((Path(str(p)), mode))
         real_chmod(p, mode, *args, **kwargs)  # type: ignore[arg-type]
 
+    os.chmod(run_dir, 0o700)
     monkeypatch.setattr(os, "stat", _fake_stat)
     monkeypatch.setattr(os, "chmod", _fake_chmod)
     write_session_token("tok_test_67890", path=run_dir / "session.token", mode=0o640)

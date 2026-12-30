@@ -287,7 +287,9 @@ def create_proxy_app(config: ProxyConfig) -> Starlette:
                     reason="peer_uid_not_allowed",
                 )
                 return JSONResponse({"error": "unauthorized peer"}, status_code=403)
-            if config.allowed_gids is not None and creds.gid not in config.allowed_gids:
+            if config.allowed_gids is not None and not (
+                creds.group_ids() & set(config.allowed_gids)
+            ):
                 audit_fn(
                     alias="-",
                     target=request.url.path,

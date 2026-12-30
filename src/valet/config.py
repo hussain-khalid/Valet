@@ -311,12 +311,6 @@ class DaemonConfig(BaseModel):
     vault_passphrase_file: str | None = None
     strict: bool = True
 
-    @model_validator(mode="after")
-    def _validate_passphrase_file(self) -> DaemonConfig:
-        if self.vault_passphrase_file is not None and not self.container_mode:
-            raise ValueError("vault_passphrase_file is only allowed when container_mode=true")
-        return self
-
 
 def load_daemon_config(path: str | Path) -> DaemonConfig:
     """Load and validate a YAML daemon config file, failing closed on any error."""

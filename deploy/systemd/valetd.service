@@ -1,7 +1,7 @@
 [Unit]
 Description=Valet local credential broker daemon
 Requires=valetd.socket
-After=network-online.target
+After=valetd.socket network-online.target
 Wants=network-online.target
 
 [Service]

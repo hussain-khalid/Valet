@@ -2,6 +2,7 @@
 Description=Valet credential broker Unix domain socket
 
 [Socket]
+Service=valetd.service
 ListenStream=/run/valet/valet.sock
 SocketUser=valet
 SocketGroup=valet-agent

@@ -26,6 +26,11 @@ class PeerCredentials:
     uid: int
     gid: int
     pid: int | None = None
+    gids: frozenset[int] = frozenset()
+
+    def group_ids(self) -> frozenset[int]:
+        """Return the peer's effective and supplementary group IDs when available."""
+        return self.gids or frozenset({self.gid})
 
 
 def generate_session_token() -> str:
@@ -42,11 +47,27 @@ def write_session_token(
     dir_mode = 0o755 if (mode & stat.S_IROTH) else (0o750 if (mode & stat.S_IRGRP) else 0o700)
     try:
         parent_mode = os.stat(token_path.parent).st_mode
-        os.chmod(token_path.parent, dir_mode | (parent_mode & stat.S_ISGID))
+        target_dir_mode = dir_mode | (parent_mode & stat.S_ISGID)
+        # Avoid a redundant chmod: an unprivileged process that is not a
+        # member of the directory's group clears S_ISGID when chmod is called,
+        # which would break group inheritance in /run/valet (2750).
+        if stat.S_IMODE(parent_mode) != target_dir_mode:
+            os.chmod(token_path.parent, target_dir_mode)
     except OSError:
         pass
 
-    fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    if gid is not None:
+        try:
+            if os.stat(token_path).st_gid != gid:
+                # Recreate so the token inherits the setgid directory's group.
+                os.unlink(token_path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, mode)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(token + "\n")
     if gid is not None:
@@ -81,6 +102,26 @@ def set_unix_socket_permissions(
         os.chmod(socket_path, mode)
 
 
+def _read_linux_supplementary_gids(pid: int, uid: int | None = None) -> frozenset[int]:
+    """Read a Linux peer's supplementary groups from /proc or the local user database."""
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("Groups:"):
+                    return frozenset(int(value) for value in line.split()[1:])
+    except (OSError, ValueError):
+        pass
+    if uid is not None:
+        try:
+            import pwd
+
+            entry = pwd.getpwuid(uid)
+            return frozenset(os.getgrouplist(entry.pw_name, entry.pw_gid))
+        except (KeyError, OSError):
+            pass
+    return frozenset()
+
+
 def get_peer_credentials(sock: Any) -> PeerCredentials | None:
     """Retrieve OS peer credentials from a connected Unix domain socket."""
     if getattr(sock, "family", None) != socket.AF_UNIX:
@@ -91,7 +132,8 @@ def get_peer_credentials(sock: Any) -> PeerCredentials | None:
         try:
             raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
             pid, uid, gid = struct.unpack("3i", raw)
-            return PeerCredentials(uid=uid, gid=gid, pid=pid)
+            gids = _read_linux_supplementary_gids(pid, uid)
+            return PeerCredentials(uid=uid, gid=gid, pid=pid, gids=gids or frozenset({gid}))
         except OSError:
             return None
 
