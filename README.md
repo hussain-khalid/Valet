@@ -2,6 +2,20 @@
 
 > A local credential broker for AI coding agents. Dev mode stops accidental leaks and naive prompt injection; isolated mode keeps secrets out of the agent's reach entirely.
 
+## 30-Second Zero-Key Demo
+
+Try Valet end-to-end in Docker with **no real API keys** required ([demo/README.md](demo/README.md)):
+
+```bash
+./demo/run_demo.sh
+```
+
+It starts an isolated `valetd` container, a local HTTPS fake upstream with a freshly generated fake key, and an unprivileged `agent` container on an `internal: true` network, then verifies:
+1. Allowed request succeeds with `Authorization` injected upstream.
+2. Base64-encoded key echo from upstream is scrubbed to `[REDACTED:demo]`.
+3. Disallowed host/alias requests and direct internet egress are blocked.
+4. Reading the vault, passphrase, or audit log as the agent user fails.
+
 ## Deployment Modes
 
 **Isolated mode is the recommended default.** Dev mode is a **compat/dev mode, not a sandbox**.

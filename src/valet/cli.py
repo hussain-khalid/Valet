@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import getpass
+import json
 import sys
 from pathlib import Path
 from typing import Annotated
@@ -310,6 +311,135 @@ def exec_command(
         sys.stderr.write(result.stderr)
         sys.stderr.flush()
     raise typer.Exit(code=result.exit_code)
+
+
+@app.command("init")
+def init_cmd(
+    target: Annotated[
+        str,
+        typer.Option("--for", help="Target agent/runtime: claude-code, cursor, or docker."),
+    ] = "claude-code",
+    out_dir: Annotated[
+        Path,
+        typer.Option("--dir", help="Directory to write starter policy.yaml and daemon.yaml."),
+    ] = Path(".valet"),
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Overwrite existing policy.yaml / daemon.yaml."),
+    ] = False,
+) -> None:
+    """Scaffold starter Valet configs and print agent setup instructions."""
+    normalized = target.strip().lower()
+    if normalized not in {"claude-code", "cursor", "docker"}:
+        typer.echo(
+            "Error: --for must be one of: claude-code, cursor, docker",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    policy_file = out_dir / "policy.yaml"
+    daemon_file = out_dir / "daemon.yaml"
+    if not force and (policy_file.exists() or daemon_file.exists()):
+        typer.echo(
+            f"Error: {policy_file} or {daemon_file} already exists (pass --force to overwrite)",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    policy_yaml = (
+        "version: 1\n"
+        "strict: true\n"
+        "aliases:\n"
+        "  anthropic:\n"
+        "    allowed_hosts: [\"api.anthropic.com\"]\n"
+        "    inject:\n"
+        "      type: header\n"
+        "      name: x-api-key\n"
+        "      format: \"{secret}\"\n"
+        "  github:\n"
+        "    allowed_hosts: [\"api.github.com\"]\n"
+        "    inject:\n"
+        "      type: header\n"
+        "      name: Authorization\n"
+        "      format: \"token {secret}\"\n"
+    )
+    container_line = "container_mode: true\n" if normalized == "docker" else ""
+    daemon_yaml = (
+        "version: 1\n"
+        "mode: isolated\n"
+        f"{container_line}"
+        "strict: true\n"
+        f"policy_path: {policy_file}\n"
+    )
+
+    policy_file.write_text(policy_yaml, encoding="utf-8")
+    daemon_file.write_text(daemon_yaml, encoding="utf-8")
+
+    typer.echo(f"Created {policy_file} and {daemon_file} (target={normalized}).")
+    typer.echo("\nNext steps:")
+    if normalized == "claude-code":
+        typer.echo("  1. Add your key in a human terminal: valet admin add anthropic")
+        typer.echo("  2. Start valetd (isolated user) or valet serve (dev mode)")
+        typer.echo("  3. Point Claude Code at Valet with a dummy key:")
+        typer.echo("     export ANTHROPIC_BASE_URL=http://127.0.0.1:8443/anthropic")
+        typer.echo("     export ANTHROPIC_API_KEY=dummy-key-replaced-by-valet")
+    elif normalized == "cursor":
+        typer.echo("  1. Add your keys in a human terminal: valet admin add github")
+        typer.echo("  2. Add Valet MCP to Cursor (.cursor/mcp.json):")
+        typer.echo(
+            '     {"mcpServers": {"valet": {"command": "python3", '
+            '"args": ["examples/mcp_server.py"]}}}'
+        )
+    else:
+        typer.echo("  1. Create deploy/secrets/vault_passphrase (chmod 0400)")
+        typer.echo(
+            "  2. Start the sidecar stack: docker compose -f deploy/docker-compose.yml up -d"
+        )
+        typer.echo(
+            "  3. Add keys: docker compose -f deploy/docker-compose.yml "
+            "exec valet valet admin add anthropic"
+        )
+
+
+@app.command("audit")
+def audit_cmd(
+    log: Annotated[
+        Path | None,
+        typer.Option("--log", help="Path to audit.jsonl (defaults to standard data dir)."),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", min=1, help="Number of recent audit entries to show."),
+    ] = 20,
+) -> None:
+    """Display recent Valet audit log entries (read-only, never accesses the vault)."""
+    from valet.auth import default_data_dir
+
+    log_path = log or (default_data_dir() / "audit.jsonl")
+    if not log_path.exists():
+        typer.echo(f"Error: audit log not found at {log_path}", err=True)
+        raise typer.Exit(code=1)
+
+    lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    for raw in lines[-limit:]:
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            typer.echo(raw)
+            continue
+        ts = str(entry.get("timestamp", ""))
+        decision = str(entry.get("decision", "")).upper()
+        alias = str(entry.get("alias", "-"))
+        mode = str(entry.get("mode", "-"))
+        target = str(entry.get("target", "-"))
+        status = entry.get("status", "-")
+        reason = entry.get("reason")
+        suffix = f" reason={reason}" if reason else ""
+        typer.echo(
+            f"{ts}  {decision:<7s}  {alias:<10s}  {mode:<4s}  "
+            f"{target}  status={status}{suffix}"
+        )
 
 
 if __name__ == "__main__":

@@ -82,6 +82,10 @@ jobs:
           if skipped:
               raise SystemExit(f"Integration tests must not be skipped in CI: {skipped}")
           PY
+      - name: Run zero-key Docker demo
+        run: |
+          ./demo/run_demo.sh
+          docker compose -f demo/docker-compose.yml down -v
 
   linux-user-isolation:
     runs-on: ubuntu-latest
