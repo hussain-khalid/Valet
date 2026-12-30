@@ -316,18 +316,37 @@ def test_sigterm_kills_process_group(tmp_path: Path) -> None:
 
     py = sys.executable
     pid_file = tmp_path / "sig_grandchild.pid"
+    # Generous timeout: on slow CI runners the vault PBKDF2 work and child
+    # interpreter startup can take several seconds before the child writes
+    # its pid file, and the SIGTERM must arrive inside this window.
     cfg = ExecConfig(
         policy=_make_exec_policy(py),
         vault=_make_vault(tmp_path),
-        timeout_seconds=10.0,
+        timeout_seconds=30.0,
         trusted_path=f"{Path(py).parent}:/usr/bin:/bin",
         strict=False,
     )
 
+    previous_handler = signal.getsignal(signal.SIGTERM)
+
     def _send_sigterm() -> None:
-        deadline = time.monotonic() + 3.0
-        while not pid_file.exists() and time.monotonic() < deadline:
+        # run_exec installs its SIGTERM handler only after vault setup and
+        # spawning the child; never fire before it is in place or pytest
+        # itself would be killed by the default SIGTERM disposition.
+        handler_deadline = time.monotonic() + 20.0
+        while (
+            signal.getsignal(signal.SIGTERM) == previous_handler
+            and time.monotonic() < handler_deadline
+        ):
+            time.sleep(0.01)
+        if signal.getsignal(signal.SIGTERM) == previous_handler:
+            return
+        # The child writes the pid file once the grandchild is running.
+        pid_deadline = time.monotonic() + 15.0
+        while not pid_file.exists() and time.monotonic() < pid_deadline:
             time.sleep(0.05)
+        if not pid_file.exists():
+            return
         os.kill(os.getpid(), signal.SIGTERM)
 
     t = threading.Thread(target=_send_sigterm, daemon=True)

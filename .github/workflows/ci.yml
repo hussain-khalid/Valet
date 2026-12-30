@@ -8,10 +8,13 @@ on:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macos-latest is arm64 and can sit unacquired until GitHub cancels it.
+        # These tests are architecture-independent, so use the Intel macOS pool.
+        os: [ubuntu-latest, macos-15-intel]
         python-version: ["3.11", "3.12"]
 
     steps:
@@ -52,6 +55,7 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python 3.12
@@ -81,16 +85,22 @@ jobs:
 
   linux-user-isolation:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies
+      - name: Install dependencies for separate service users
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          sudo mkdir -p /opt/valet-ci
+          sudo chown "$USER" /opt/valet-ci
+          python -m venv /opt/valet-ci/venv
+          /opt/valet-ci/venv/bin/python -m pip install --upgrade pip
+          /opt/valet-ci/venv/bin/pip install ".[dev]"
+          sudo cp -r tests /opt/valet-ci/tests
+          sudo chmod -R a+rX /opt/valet-ci
       - name: Create separate OS users and run valetd + agent isolation test
         run: |
           sudo useradd --system --home-dir /var/lib/valet --shell /usr/sbin/nologin valet
@@ -99,7 +109,8 @@ jobs:
           AGENT_UID=$(id -u valet-agent)
           AGENT_GID=$(id -g valet-agent)
 
-          sudo mkdir -p /etc/valet /var/lib/valet /run/valet
+          sudo mkdir -p /etc/valet /var/lib/valet /run/valet /opt/valet-ci/results
+          sudo chown valet-agent:valet-agent /opt/valet-ci/results
           sudo chown valet:valet /var/lib/valet
           sudo chmod 0700 /var/lib/valet
           sudo chown valet:valet-agent /run/valet
@@ -137,8 +148,11 @@ jobs:
           sudo chown root:root /etc/valet/daemon.yaml
           sudo chmod 0644 /etc/valet/daemon.yaml
 
+          # Use only the /opt venv/copy; service users cannot read runner home files.
+          cd /opt/valet-ci/results
+
           # Seed vault as valet user
-          sudo -u valet XDG_DATA_HOME=/var/lib/valet python3 - <<'PY'
+          sudo -u valet XDG_DATA_HOME=/var/lib/valet /opt/valet-ci/venv/bin/python - <<'PY'
           from pathlib import Path
           from valet.vault import EncryptedFileBackend, Vault
           v = Vault(
@@ -152,7 +166,8 @@ jobs:
           sudo chmod 0600 /var/lib/valet/vault.enc
 
           # Start valetd as valet user
-          sudo -u valet XDG_DATA_HOME=/var/lib/valet valetd --config /etc/valet/daemon.yaml &
+          sudo -u valet XDG_DATA_HOME=/var/lib/valet \
+            /opt/valet-ci/venv/bin/valetd --config /etc/valet/daemon.yaml &
           VALETD_PID=$!
           for _ in $(seq 1 50); do
             [ -S /run/valet/valet.sock ] && [ -f /run/valet/session.token ] && break
@@ -161,6 +176,7 @@ jobs:
 
           # Run isolation test as valet-agent user (must pass, 0 skipped)
           sudo -u valet-agent \
+            env PYTHONDONTWRITEBYTECODE=1 \
             VALET_LINUX_USER_ISOLATION_TEST=1 \
             VALET_TEST_VAULT_PATH=/var/lib/valet/vault.enc \
             VALET_TEST_POLICY_PATH=/etc/valet/policy.yaml \
@@ -168,12 +184,15 @@ jobs:
             VALET_TEST_AUDIT_PATH=/var/lib/valet/audit.jsonl \
             VALET_TEST_TOKEN_PATH=/run/valet/session.token \
             VALET_TEST_SOCKET_PATH=/run/valet/valet.sock \
-            pytest -v tests/test_exec_isolation_linux.py --junitxml=junit-linux-users.xml
+            /opt/valet-ci/venv/bin/pytest -v -p no:cacheprovider \
+            /opt/valet-ci/tests/test_exec_isolation_linux.py \
+            --junitxml=/opt/valet-ci/results/junit-linux-users.xml
 
           # Verify group inheritance survives a daemon restart without manual chown/chmod
           sudo kill $VALETD_PID
           wait $VALETD_PID || true
-          sudo -u valet XDG_DATA_HOME=/var/lib/valet valetd --config /etc/valet/daemon.yaml &
+          sudo -u valet XDG_DATA_HOME=/var/lib/valet \
+            /opt/valet-ci/venv/bin/valetd --config /etc/valet/daemon.yaml &
           VALETD_PID=$!
           for _ in $(seq 1 50); do
             [ -S /run/valet/valet.sock ] && [ -f /run/valet/session.token ] && break
@@ -181,6 +200,7 @@ jobs:
           done
 
           sudo -u valet-agent \
+            env PYTHONDONTWRITEBYTECODE=1 \
             VALET_LINUX_USER_ISOLATION_TEST=1 \
             VALET_TEST_VAULT_PATH=/var/lib/valet/vault.enc \
             VALET_TEST_POLICY_PATH=/etc/valet/policy.yaml \
@@ -188,16 +208,28 @@ jobs:
             VALET_TEST_AUDIT_PATH=/var/lib/valet/audit.jsonl \
             VALET_TEST_TOKEN_PATH=/run/valet/session.token \
             VALET_TEST_SOCKET_PATH=/run/valet/valet.sock \
-            pytest -v tests/test_exec_isolation_linux.py --junitxml=junit-linux-users-restart.xml
+            /opt/valet-ci/venv/bin/pytest -v -p no:cacheprovider \
+            /opt/valet-ci/tests/test_exec_isolation_linux.py \
+            --junitxml=/opt/valet-ci/results/junit-linux-users-restart.xml
 
           sudo kill $VALETD_PID || true
 
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
-          tree = ET.parse("junit-linux-users.xml")
-          cases = tree.findall(".//testcase")
-          assert len(cases) >= 1, "expected at least 1 testcase"
-          skipped = [tc.attrib.get("name", "") for tc in cases if tc.find("skipped") is not None]
-          if skipped:
-              raise SystemExit(f"Linux user isolation test must not be skipped: {skipped}")
+          for junit_path in (
+              "/opt/valet-ci/results/junit-linux-users.xml",
+              "/opt/valet-ci/results/junit-linux-users-restart.xml",
+          ):
+              tree = ET.parse(junit_path)
+              cases = tree.findall(".//testcase")
+              assert len(cases) >= 1, f"{junit_path}: expected at least 1 testcase"
+              skipped = [
+                  tc.attrib.get("name", "")
+                  for tc in cases
+                  if tc.find("skipped") is not None
+              ]
+              if skipped:
+                  raise SystemExit(
+                      f"{junit_path}: Linux user isolation test must not be skipped: {skipped}"
+                  )
           PY

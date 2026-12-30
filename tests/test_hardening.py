@@ -57,8 +57,9 @@ def test_mlockall_failure_logs_warning_and_continues(
 
 
 def test_isolated_self_check_rejects_bad_vault_audit_token_and_config_perms(
-    tmp_path: Path,
+    private_tmp_path: Path,
 ) -> None:
+    tmp_path = private_tmp_path
     policy_path = tmp_path / "policy.yaml"
     daemon_cfg_path = tmp_path / "daemon.yaml"
     vault_path = tmp_path / "vault.enc"
@@ -145,7 +146,10 @@ def test_isolated_self_check_rejects_bad_vault_audit_token_and_config_perms(
         )
 
 
-def test_isolated_self_check_rejects_symlinks_and_writable_parent_dirs(tmp_path: Path) -> None:
+def test_isolated_self_check_rejects_symlinks_and_writable_parent_dirs(
+    private_tmp_path: Path,
+) -> None:
+    tmp_path = private_tmp_path
     state_dir = tmp_path / "state"
     state_dir.mkdir(mode=0o700)
     os.chmod(state_dir, 0o700)
