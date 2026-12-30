@@ -162,6 +162,10 @@ def test_container_sidecar_live_isolation_and_e2e_scrubbing(tmp_path: Path) -> N
         secret_file.write_text("integration-test-passphrase-123\n", encoding="utf-8")
         os.chmod(secret_file, 0o400)
         created_secret = True
+    # Read the passphrase while it is still readable by the current user:
+    # _ensure_secret_owned_by_valet hands the file to container uid 10001,
+    # after which only root can read it.
+    pw = secret_file.read_text(encoding="utf-8").strip()
     _ensure_secret_owned_by_valet(secret_file)
 
     policy_file = _DEPLOY_DIR / "policy.container.yaml"
@@ -213,7 +217,6 @@ def test_container_sidecar_live_isolation_and_e2e_scrubbing(tmp_path: Path) -> N
         assert "PASS:" in verify.stdout
 
         # 2. Add fake secret for `echo` via interactive PTY inside valet container
-        pw = secret_file.read_text(encoding="utf-8").strip()
         add_script = (
             "import pty, os\n"
             "pid, fd = pty.fork()\n"
